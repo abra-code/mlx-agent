@@ -255,8 +255,8 @@ mid-generation cancellation) against a running server.
 
 Newline-delimited JSON-RPC 2.0 over stdin/stdout. Implements `initialize`, `session/new`
 (`configOptions` is always empty - see below), `session/prompt` (streams
-`agent_message_chunk` and, for thinking models, `agent_thought_chunk` split out of
-`<think></think>` or Gemma 4's `<|channel>thought ... <channel|>`), `session/cancel`,
+`agent_message_chunk` and, for thinking models, `agent_thought_chunk`, split out by
+mlx-swift-lm or llama-server, or out of inline `<think></think>`), `session/cancel`,
 `session/set_config_option` (switches the model),
 and `session/prime` (replaces the session context with a supplied transcript for
 resume/fresh flows - see [`docs/session-prime.md`](docs/session-prime.md)).
@@ -289,10 +289,10 @@ that CALLS A TOOL and asserts no raw model markers (harmony `<|channel|>...`, `<
 Gemma 4's `<|channel>` / `<channel|>`) reach the visible message. All three regressions it
 guards only manifest across a tool call, so they are invisible to a chat-only run.
 
-Run it BOTH ways. It used to hardcode `--backend openai`, which is why the Gemma 4 leak went
-unseen: on llama-server the SERVER splits reasoning into `reasoning_content` and the markers
-never reach `ThinkSplitter`, so the native MLX path - the one the apps use for safetensors
-models - had no coverage at all.
+Run it BOTH ways. The two backends get reasoning split out by different code - llama-server
+into `reasoning_content`, mlx-swift-lm into `Generation.reasoning` - and it used to hardcode
+`--backend openai`, which is why a Gemma 4 leak on the native MLX path (the one the apps use
+for safetensors models) once went unseen.
 
 ```
 python3 tools/acp_tool_leak.py build/Build/Products/Debug/mlx-agent \

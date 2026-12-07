@@ -20,9 +20,9 @@
 // gated tool. Tools come from the MCP servers named in --mcp-config (see MCPClients).
 //
 // Reasoning reaches the client as agent_thought_chunk rather than agent_message_chunk, so
-// it folds away in the UI. The two backends separate it differently: the MLX path streams
-// raw text with inline <think></think> tags that ThinkSplitter (see the AgentText target)
-// classifies, while llama-server classifies it for us into `reasoning_content`. One live
+// it folds away in the UI. The engine separates it: mlx-swift-lm into `Generation.reasoning`,
+// llama-server into `reasoning_content`. Inline <think></think> tags that neither split out
+// are classified by ThinkSplitter (see the AgentText target). One live
 // backend per process (both keep the conversation and reuse the KV cache / prefix across
 // prompts, so a follow-up turn's prefill is cheaper).
 //

@@ -20,22 +20,29 @@ import MLX
 import MLXLMCommon
 import MLXLLM
 
-/// What one model pass emits. This is MLXLMCommon's `Generation` plus the one case it has
-/// no room for: reasoning the SERVER already separated out.
+/// What one model pass emits: MLXLMCommon's `Generation`, relabeled, plus the distinction
+/// between text that still has to be classified and text that already has been.
 ///
-/// `Generation` is a closed public enum (`chunk` / `toolCall` / `info`), so `.reasoning`
-/// cannot be added to it. The distinction has to survive the trip to Agent, because the
-/// two kinds of reasoning arrive with different certainty:
-///   .text      - raw model output. May carry inline <think> markers; ThinkSplitter has to
-///                parse it to find out, and a marker may straddle chunk boundaries.
-///   .reasoning - llama-server ALREADY classified this (`reasoning_content`). It must
-///                bypass ThinkSplitter: re-parsing text that is known to be reasoning would
-///                let a literal "</think>" inside it close the block early and spill the
-///                remainder into the visible answer - the very bug class this all exists to
-///                prevent.
+/// Text arrives with two levels of certainty, and the difference has to survive the trip to
+/// Agent:
+///   .text      - raw model output. May carry inline <think> markers; Agent's ThinkSplitter
+///                has to parse it to find out, and a marker may straddle chunk boundaries.
+///                Yielded by OpenAIBackend (`delta.content`) and FoundationBackend.
+///   .message / .reasoning - ALREADY classified, by llama-server (`reasoning_content`) or by
+///                mlx-swift-lm (`Generation.chunk` / `Generation.reasoning`). Both bypass
+///                ThinkSplitter: re-parsing text that is known to be reasoning would let a
+///                literal "</think>" inside it close the block early and spill the remainder
+///                into the visible answer, and re-parsing a known answer would let a literal
+///                "<think>" in it hide the rest - the very bug class this all exists to prevent.
+///
+/// A backend that yields `.message` never yields `.text` in the same pass. Mixing them would
+/// let a `.message` or `.reasoning` segment overtake raw text still sitting in the splitter's
+/// hold-back and reorder the two on screen.
 enum BackendEvent: Sendable {
     /// Raw model text, to be classified by ThinkSplitter.
     case text(String)
+    /// Text the backend knows is answer; goes straight to message.
+    case message(String)
     /// Text the backend knows is reasoning; goes straight to thought.
     case reasoning(String)
     case toolCall(ToolCall)
@@ -159,26 +166,26 @@ final class MLXBackend: GenerationBackend, @unchecked Sendable {
     /// message cannot be inspected for tool calls after the fact. Gate-owned.
     private var lastAssistantHasUnansweredCalls = false
 
-    /// Projects the recorded assistant text down to the ANSWER, so reasoning never re-enters the
-    /// prompt as ordinary assistant content. Gate-owned.
+    /// Classifies raw `<think>` text for models whose reasoning mlx-swift-lm does NOT classify
+    /// itself. Gate-owned.
     ///
-    /// This is the parity OpenAIBackend already had: its `text` accumulates `delta.content` and
-    /// never `reasoning_content`, so its history has always been reasoning-free. The MLX path
-    /// recorded the raw stream instead, markers and all.
+    /// Since 3.33, mlx-swift-lm splits reasoning out of the stream for every model that declares
+    /// a reasoning protocol (`ModelConfiguration.reasoningConfig`: Qwen3 and its relatives,
+    /// DeepSeek-R1 and its distills, Gemma 4's labeled channels, ...): `.chunk` is then answer
+    /// only and `.reasoning` arrives on its own, delimiters removed. For those models this
+    /// splitter is never fed. A model that declares nothing still streams `<think>` inline in
+    /// `.chunk`, and this splitter is what keeps that out of the answer and out of the history.
     ///
-    /// Gemma 4's template hid that for the common case - its `strip_thinking()` macro removes
-    /// channel blocks when re-rendering assistant content - but it removes EVERY channel, and
-    /// Gemma 4 names the channel carrying the ANSWER `content`. Rendered against the real
-    /// template, an assistant turn recorded as `<|channel>content ... <channel|>` comes back
-    /// EMPTY: the reply is erased from the history it belongs in. `<think>` families have no
-    /// such macro at all, so for them the raw markers went straight back into the next prompt.
+    /// The history half matters as much as the display half. OpenAIBackend's `text` accumulates
+    /// `delta.content` and never `reasoning_content`, so its history has always been
+    /// reasoning-free; the MLX path has to record only the answer for the same reason, or raw
+    /// markers go straight back into the next prompt, which no `<think>` family's template
+    /// expects.
     ///
-    /// Deliberately a SECOND splitter rather than a reclassification of the event stream: Agent
-    /// stays the sole classifier of what the reader sees. A backend yielding `.reasoning` in
-    /// place of raw `.text` would let a thought segment overtake message text still sitting in
-    /// Agent's hold-back and reorder the two on screen. Two splitters over the same bytes is the
-    /// price of exact display ordering; it is pure string scanning, invisible next to decode.
-    private var historySplitter = ThinkSplitter()
+    /// The backend yields the result as `.message` / `.reasoning`, never as raw `.text`, so Agent
+    /// does no second classification and one splitter decides both what is shown and what is
+    /// recorded. Per-turn lifetime, flushed at the end of every pass; see `reconcileHistory`.
+    private var fallbackSplitter = ThinkSplitter()
 
     /// The KV cache, and the prompt tokens it is known to hold. The cache also holds whatever the
     /// model generated after that prompt, whose token ids we never see; the surplus is trimmed on
@@ -202,9 +209,9 @@ final class MLXBackend: GenerationBackend, @unchecked Sendable {
         set { lock.withLock { toolSpecs = newValue } }
     }
 
-    /// The library's `Generation` values, relabeled as `BackendEvent`. This path never yields
-    /// `.reasoning`: mlx-swift-lm streams raw text, so any <think> markers are inline and it is
-    /// ThinkSplitter's job to find them.
+    /// The library's `Generation` values, relabeled as `BackendEvent`. Text always leaves as
+    /// `.message` / `.reasoning`, never as raw `.text`: mlx-swift-lm has classified it, or
+    /// `fallbackSplitter` has.
     ///
     /// `new` is appended INSIDE the gate rather than here, so that a pass abandoned by a cancel
     /// finishes recording its own turn before the next prompt's turn lands. Appending here would
@@ -235,7 +242,7 @@ final class MLXBackend: GenerationBackend, @unchecked Sendable {
         await withPass {
             messages = instructions.map { [Chat.Message.system($0)] } ?? []
             lastAssistantHasUnansweredCalls = false
-            historySplitter = ThinkSplitter()
+            fallbackSplitter = ThinkSplitter()
             cache = []
             cachedTokens = []
         }
@@ -258,11 +265,11 @@ final class MLXBackend: GenerationBackend, @unchecked Sendable {
     ///   dispatch. Reachable today with `--max-tool-iters 1`.
     /// - Two user turns in a row, when a pass throws and records no assistant reply.
     private func reconcileHistory(before new: [Chat.Message]) {
-        // A user turn starts a new reasoning scope, so the projection splitter restarts with it -
-        // the same per-turn lifetime Agent gives its display splitter. WITHIN a turn the state
-        // must survive, because a reasoning block may span a tool call and the pass after it has
-        // to know it is still inside one.
-        if new.first?.role == .user { historySplitter = ThinkSplitter() }
+        // A user turn starts a new reasoning scope, so the fallback splitter restarts with it -
+        // the same per-turn lifetime Agent gives its own splitter. WITHIN a turn the state must
+        // survive, because a reasoning block may span a tool call and the pass after it has to
+        // know it is still inside one.
+        if new.first?.role == .user { fallbackSplitter = ThinkSplitter() }
 
         if lastAssistantHasUnansweredCalls, new.first?.role != .tool, let last = messages.indices.last {
             log("dropping unanswered tool-call announcement from the rendered history")
@@ -363,21 +370,42 @@ final class MLXBackend: GenerationBackend, @unchecked Sendable {
             modelConfiguration: configuration,
             tokenizer: tokenizer,
             iterator: iterator,
-            tools: toolSpecs)
+            tools: toolSpecs,
+            reasoningPrimedInside: Self.promptPrimesReasoning(
+                fullTokens, configuration: configuration, tokenizer: tokenizer))
+        let libraryClassifies = Self.libraryClassifiesReasoning(configuration)
 
         // The ANSWER, for the history: reasoning is streamed to the client but never recorded.
-        // The chunk yielded below is still the RAW one - classifying the event stream here would
-        // reorder thought against message downstream (see `historySplitter`).
         var answer = ""
         var calls: [ToolCall] = []
+        func yieldClassified(_ segments: [(ThinkSplitter.Kind, String)]) {
+            for (kind, seg) in segments {
+                switch kind {
+                case .message:
+                    answer += seg
+                    continuation.yield(.message(seg))
+                case .thought:
+                    continuation.yield(.reasoning(seg))
+                }
+            }
+        }
         for await generation in generations {
             if Task.isCancelled { break }
             switch generation {
             case .chunk(let chunk):
-                for (kind, seg) in historySplitter.feed(chunk) where kind == .message {
-                    answer += seg
+                if libraryClassifies {
+                    answer += chunk
+                    continuation.yield(.message(chunk))
+                } else {
+                    yieldClassified(fallbackSplitter.feed(chunk))
                 }
-                continuation.yield(.text(chunk))
+            case .reasoning(let text):
+                // Not expected while the fallback splitter is in use (a model the library does
+                // not classify gets no `.reasoning`), but if it ever comes, release the
+                // splitter's held-back tail first so this thought cannot overtake it. The library
+                // has already ended that text, so no marker can straddle this boundary.
+                if !libraryClassifies { yieldClassified(fallbackSplitter.flush()) }
+                continuation.yield(.reasoning(text))
             case .toolCall(let call):
                 calls.append(call)
                 continuation.yield(.toolCall(call))
@@ -407,6 +435,9 @@ final class MLXBackend: GenerationBackend, @unchecked Sendable {
                 }
             case .info(let info):
                 continuation.yield(.info(info))
+            case .steering:
+                // ChatSession's mid-turn steering reports; a bare generateTask never yields one.
+                break
             @unknown default:
                 break
             }
@@ -420,8 +451,8 @@ final class MLXBackend: GenerationBackend, @unchecked Sendable {
 
         // This pass's stream is over, so no further chunk can complete a marker that straddled a
         // chunk boundary: whatever the splitter still holds is final text. Same contract, and the
-        // same reason, as Agent's end-of-pass flush.
-        for (kind, seg) in historySplitter.flush() where kind == .message { answer += seg }
+        // same reason, as Agent's end-of-pass flush. A no-op when the library classifies.
+        yieldClassified(fallbackSplitter.flush())
 
         // Recorded even on cancellation, deliberately: the partial answer is what the reader
         // already saw, so leaving it out would make the history disagree with the screen. A pass
@@ -451,6 +482,38 @@ final class MLXBackend: GenerationBackend, @unchecked Sendable {
         let limit = min(a.count, b.count)
         while i < limit, a[i] == b[i] { i += 1 }
         return i
+    }
+
+    /// Whether mlx-swift-lm splits this model's reasoning out of `Generation.chunk` itself: the
+    /// model declares a reasoning protocol, or speaks a framed token protocol (GPT-OSS's Harmony,
+    /// Muse-Glimmer's Atem) that carries its own reasoning channel. Either way `.chunk` is then
+    /// answer only. Read from the configuration the factory resolved at load, which is where
+    /// both are inferred.
+    static func libraryClassifiesReasoning(_ configuration: ModelConfiguration) -> Bool {
+        if configuration.reasoningConfig != nil { return true }
+        switch configuration.toolCallFormat {
+        case .gptOSS?, .atem?: return true
+        default: return false
+        }
+    }
+
+    /// Whether the rendered prompt ends inside an open reasoning block, for
+    /// `generateTask(reasoningPrimedInside:)`. Some templates prefill the opening delimiter
+    /// (DeepSeek-R1's trailing `<think>`), so the model's first token is already reasoning and
+    /// no opener ever reaches the stream; left `false`, the whole thought would arrive as answer.
+    ///
+    /// `generateTask` does not work this out itself (the library's `generate()` entry points
+    /// do, from the input they are given), so a caller that drives TokenIterator directly has
+    /// to. Pass the WHOLE rendered prompt, not what is left to prefill: with a reused KV cache
+    /// that is only a suffix.
+    static func promptPrimesReasoning(
+        _ promptTokens: [Int], configuration: ModelConfiguration, tokenizer: any Tokenizer
+    ) -> Bool {
+        guard let config = configuration.reasoningConfig, !promptTokens.isEmpty else {
+            return false
+        }
+        return ReasoningEventEmitter.promptEndsInsideReasoning(
+            promptTokens: promptTokens, config: config, tokenizer: tokenizer)
     }
 }
 
@@ -843,8 +906,8 @@ final class OpenAIBackend: GenerationBackend, @unchecked Sendable {
             // and would render verbatim in the answer. llama-server already has a parser per
             // family, so this is its job, not ours. Measured on llama-server 9553: tool_calls
             // are parsed identically under "none" and "auto" - only reasoning placement
-            // differs. The MLX backend has no server to do this and still relies on
-            // ThinkSplitter.
+            // differs. On the MLX backend mlx-swift-lm does the same job in-process
+            // (`Generation.reasoning`).
             "reasoning_format": "auto",
             "temperature": Self.round6(parameters.temperature),
         ]

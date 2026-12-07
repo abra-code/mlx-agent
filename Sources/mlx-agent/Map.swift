@@ -1051,11 +1051,15 @@ private final class MLXMapEngine: MapEngine, @unchecked Sendable {
             let iterator = try TokenIterator(
                 input: LMInput(tokens: MLXArray(tokens)), model: context.model,
                 cache: nil, parameters: params)
+            // Only `.chunk` is collected below: for a model whose reasoning mlx-swift-lm
+            // classifies, the thinking arrives as `.reasoning` and stays out of the output.
             let (stream, task) = generateTask(
                 promptTokenCount: tokens.count,
                 modelConfiguration: context.configuration,
                 tokenizer: context.tokenizer,
-                iterator: iterator)
+                iterator: iterator,
+                reasoningPrimedInside: MLXBackend.promptPrimesReasoning(
+                    tokens, configuration: context.configuration, tokenizer: context.tokenizer))
             var out = ""
             var pieces = 0     // fallback token count if no .info arrives (e.g. cancellation)
             var genTokens = 0
@@ -1067,6 +1071,12 @@ private final class MLXMapEngine: MapEngine, @unchecked Sendable {
                     out += piece
                     pieces += 1
                     meter.liveToken()   // live count for the ETA reporter
+                case .reasoning:
+                    // Kept out of the output, but these are still generated tokens: counting
+                    // them keeps the ETA moving during a long think and the fallback count
+                    // in line with the `.info` total it stands in for.
+                    pieces += 1
+                    meter.liveToken()
                 case .info(let info):
                     genTokens = info.generationTokenCount
                     genTime = info.generateTime

@@ -192,9 +192,13 @@ final class Agent: @unchecked Sendable {
                         for (kind, seg) in splitter.feed(chunk) {
                             delegate?.agentEmitText(kind: kind, seg)
                         }
-                    case .reasoning(let text):
-                        // Already classified by the server: straight to thought, never
+                    case .message(let text):
+                        // Already classified by the backend: straight to message, never
                         // through the splitter (see BackendEvent).
+                        delegate?.agentEmitText(kind: .message, text)
+                    case .reasoning(let text):
+                        // Already classified by the server or the library: straight to
+                        // thought, never through the splitter (see BackendEvent).
                         delegate?.agentEmitText(kind: .thought, text)
                     case .toolCall(let call):
                         pendingCalls.append(call)

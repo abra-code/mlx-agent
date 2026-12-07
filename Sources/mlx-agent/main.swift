@@ -322,7 +322,7 @@ func runOneCase(_ c: GateCase, container: ModelContainer) async -> CaseResult {
                         note: "exceeded max tool calls (\(maxToolCallsPerCase))",
                         latency: Date().timeIntervalSince(t0))
                 }
-            } else if case .text(let chunk) = ev {
+            } else if case .message(let chunk) = ev {
                 turn1Text += chunk
             }
         }
@@ -379,7 +379,7 @@ func runOneCase(_ c: GateCase, container: ModelContainer) async -> CaseResult {
     var turn2Text = ""
     do {
         for try await ev in backend.stream(toolMessages) {
-            if case .text(let chunk) = ev { turn2Text += chunk }
+            if case .message(let chunk) = ev { turn2Text += chunk }
         }
     } catch {
         return CaseResult(
@@ -402,7 +402,7 @@ func runGate(model dir: String, extraEOSTokens: Set<String>) async throws -> Int
     print(String(repeating: "=", count: 78))
     print("mlx-agent tool-calling gate")
     print("model  : \(dir)")
-    print("engine : mlx-swift-lm 3.32.3 (MLXBackend + ToolCallProcessor)")
+    print("engine : mlx-swift-lm 3.33.0 (MLXBackend + ToolCallProcessor)")
     print(String(repeating: "=", count: 78))
 
     let baseline = MLX.Memory.snapshot()

@@ -171,22 +171,29 @@ struct BackendDigestGenerator: DigestModel {
             group.addTask {
                 var answer = ""
                 var reasoningBytes = 0
-                // The MLX path never yields `.reasoning`: it streams raw text, so a <think> block
-                // arrives inline as `.text`. Counting those bytes against the answer cap would cut
-                // a reasoning model off BEFORE it emits the object - the same model summarizes
-                // fine through llama-server, which splits reasoning out for us. So the same
-                // splitter MLXBackend uses to project its own history is used to tell the two
-                // apart, and only the message channel is kept.
+                // Reasoning must not count against the answer cap, or a reasoning model would be
+                // cut off BEFORE it emits the object. Both backends classify it for us
+                // (`.reasoning`: mlx-swift-lm's `Generation.reasoning`, llama-server's
+                // `reasoning_content`); raw `.text` that may still carry an inline <think> block
+                // goes through the same splitter Agent uses, and only the message channel is kept.
                 let splitter = ThinkSplitter()
                 // `.user` is built in here rather than passed in: Chat.Message is not Sendable, so
                 // it cannot cross into this closure.
                 for try await event in backend.stream([.user(prompt)]) {
-                    guard case .text(let chunk) = event else { continue }
-                    for (kind, piece) in splitter.feed(chunk) {
-                        switch kind {
-                        case .message: answer += piece
-                        case .thought: reasoningBytes += piece.utf8.count
+                    switch event {
+                    case .text(let chunk):
+                        for (kind, piece) in splitter.feed(chunk) {
+                            switch kind {
+                            case .message: answer += piece
+                            case .thought: reasoningBytes += piece.utf8.count
+                            }
                         }
+                    case .message(let piece):
+                        answer += piece
+                    case .reasoning(let piece):
+                        reasoningBytes += piece.utf8.count
+                    case .toolCall, .rejectedToolCall, .info:
+                        continue
                     }
                     // A model that never stops is otherwise bounded only by the timeout, and on a
                     // slow local model that is minutes of a restore the user is waiting on.

@@ -16,7 +16,9 @@
 #
 #   3. ThinkSplitter knew only <think>/</think>, so Gemma 4's reasoning delimiters -
 #      <|channel>thought\n...<channel|>, real special tokens - were classified as ordinary
-#      message text and rendered in the answer bubble.
+#      message text and rendered in the answer bubble. Fixed first in ThinkSplitter, and
+#      since mlx-swift-lm 3.33 by the library itself (Generation.reasoning), so on
+#      --backend mlx this now guards the library's classification.
 #
 # A TOOL CALL IS REQUIRED to reproduce all three: (2) lives on the tool path, and Gemma 4's
 # template only makes the model emit the channel itself when the previous message was a tool
