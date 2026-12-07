@@ -220,6 +220,10 @@ final class MapServer: @unchecked Sendable {
     // MARK: Run loop
 
     func run() async {
+        if let problem = Self.spoolProblem(spoolDir.path) {
+            log("refusing to serve: \(problem)")
+            return
+        }
         // Parent-death detection via stdin EOF, but ONLY when stdin is a pipe - i.e. the parent
         // holds the write end and its close is a real death signal. A daemon spawned by a shell
         // handler gets /dev/null (or a closed) stdin, which reads as instant EOF; installing the
@@ -784,8 +788,8 @@ final class MapServer: @unchecked Sendable {
         if let inline = obj["text"] as? String {
             text = inline
         } else if let name = obj["text_file"] as? String, !name.isEmpty,
-            let data = try? Data(
-                contentsOf: spoolDir.appending(component: (name as NSString).lastPathComponent)),
+            let data = Self.readRegularFile(
+                spoolDir.appending(component: (name as NSString).lastPathComponent)),
             let fromFile = String(data: data, encoding: .utf8)
         {
             text = fromFile
@@ -863,7 +867,43 @@ final class MapServer: @unchecked Sendable {
     }
 
     private func writeText(_ text: String, to url: URL) {
-        try? Data(text.utf8).write(to: url, options: .atomic)
+        Self.writePrivate(Data(text.utf8), to: url)
+    }
+
+    /// Write `data` to `url` atomically, readable by the owner only: the spool's outputs are the
+    /// model's rendering of the user's text.
+    private static func writePrivate(_ data: Data, to url: URL) {
+        guard (try? data.write(to: url, options: .atomic)) != nil else { return }
+        try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+    }
+
+    /// The bytes of the regular file at `url`, or nil. Opened without following a link at the
+    /// name (O_NOFOLLOW), so a link planted in the spool cannot make the map read a file
+    /// elsewhere and write the model's rendering of it into result.txt. O_NONBLOCK because the
+    /// regular-file check comes after the open, and opening a FIFO for reading would otherwise
+    /// wait for a writer that never comes; it changes nothing for a regular file.
+    static func readRegularFile(_ url: URL) -> Data? {
+        let descriptor = open(url.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+        guard descriptor >= 0 else { return nil }
+        let handle = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
+        var info = stat()
+        guard fstat(descriptor, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG else { return nil }
+        return try? handle.readToEnd() ?? Data()
+    }
+
+    /// Why the spool folder may not be used, or nil: it must belong to this user and must not
+    /// be writable by everyone, since whoever can write it chooses what the model reads and
+    /// where its output goes.
+    static func spoolProblem(_ path: String) -> String? {
+        var info = stat()
+        guard stat(path, &info) == 0 else { return nil }  // missing: the poll loop handles it
+        if info.st_uid != getuid() {
+            return "the spool folder \(path) belongs to another user"
+        }
+        if (info.st_mode & S_IWOTH) != 0 {
+            return "the spool folder \(path) is writable by every user"
+        }
+        return nil
     }
 
     /// Append one JSON object as a line to results.jsonl (collect mode). Single writer, so a
@@ -872,13 +912,21 @@ final class MapServer: @unchecked Sendable {
         guard var data = try? JSONSerialization.data(withJSONObject: obj, options: [.sortedKeys])
         else { return }
         data.append(0x0A)
-        if let handle = try? FileHandle(forWritingTo: resultsJsonlURL) {
-            defer { try? handle.close() }
-            _ = try? handle.seekToEnd()
-            try? handle.write(contentsOf: data)
-        } else {
-            try? data.write(to: resultsJsonlURL, options: .atomic)
+        // Appended only to a regular file reached without following a link at the name:
+        // `FileHandle(forWritingTo:)` follows one, so a link planted in the spool would have the
+        // model's output appended to whatever file it names. Anything else at the name is
+        // replaced by a fresh owner-only file, which keeps the 0600 the job's reset gave it.
+        let descriptor = open(
+            resultsJsonlURL.path, O_WRONLY | O_APPEND | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+        if descriptor >= 0 {
+            let handle = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
+            var info = stat()
+            if fstat(descriptor, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG {
+                try? handle.write(contentsOf: data)
+                return
+            }
         }
+        Self.writePrivate(data, to: resultsJsonlURL)
     }
 
     private func writeStatus(
@@ -895,7 +943,7 @@ final class MapServer: @unchecked Sendable {
         if let tokensTotal { obj["tokens_total"] = tokensTotal }
         if let etaSec { obj["eta_sec"] = etaSec }
         if let data = try? JSONSerialization.data(withJSONObject: obj, options: [.sortedKeys]) {
-            try? data.write(to: statusURL, options: .atomic)
+            Self.writePrivate(data, to: statusURL)
         }
     }
 

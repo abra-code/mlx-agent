@@ -353,6 +353,18 @@ final class Agent: @unchecked Sendable {
         var outcome = DispatchResult.result("{\"error\": \"tool dispatch produced no result\"}")
         defer { releaseInFlight(claimKey, outcome: outcome) }
 
+        // Tools are hidden (chat mode): the model was given no tools, so a call it writes anyway
+        // - remembered from a restored transcript, or named by text it read - is refused, never
+        // run. Hiding the list alone does not stop the parser from yielding a call.
+        guard hasTools else {
+            let msg = "{\"error\": \"tools are off for this conversation\"}"
+            delegate?.agentToolCallStarted(
+                id: toolCallID, title: name, kind: "other", rawInput: rawInput)
+            delegate?.agentToolCallFinished(id: toolCallID, status: "failed", output: msg)
+            outcome = .result(msg)
+            return outcome
+        }
+
         guard let registry, let route = registry.route(name) else {
             let msg = "{\"error\": \"unknown tool: \(name)\"}"
             delegate?.agentToolCallStarted(
