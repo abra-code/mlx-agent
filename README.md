@@ -70,8 +70,9 @@ mlx-agent --version
   (`Sources/mlx-agent/Version.swift`) shared with the ACP `initialize` reply's
   `agentInfo.version` and the MCP client identity, so all three cannot drift.
 
-Guardrails (`acp` and `oneshot`): `--max-tool-iters <n>` (10), `--tool-timeout <sec>`
-(60), `--tool-result-bytes <n>` (32768).
+Guardrails (`acp` and `oneshot`): `--max-tool-iters <n>` (0, no cap), `--tool-timeout <sec>`
+(60), `--tool-result-bytes <n>` (32768). A model that loops - the same tool calls getting the
+same results, many rounds in a row - is stopped whatever the cap.
 
 ### Backends (`--backend`, default `mlx`)
 

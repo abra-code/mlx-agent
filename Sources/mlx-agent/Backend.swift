@@ -6,7 +6,7 @@
 // (Chat.Message, Generation, ToolSpec, ToolCall) - plain Codable data that any backend
 // can translate to/from its own wire format. Tool calls surface as `.toolCall` events for
 // the external loop to dispatch, which is what lets us enforce the iteration cap /
-// timeout / dedup guardrails that mlx-swift-lm's own internal restart loop does not
+// timeout / loop guardrails that mlx-swift-lm's own internal restart loop does not
 // provide.
 //
 // Two backends live here, and they are deliberately symmetric: each owns its conversation
@@ -1131,7 +1131,7 @@ private struct ToolCallAccumulator {
     /// it), and one whose accumulated `arguments` are non-empty but unparseable - that is
     /// what a call truncated at max_tokens looks like (`{"path": "/etc/ho`), and dispatching
     /// it as `read_file()` with silently-empty arguments would run the WRONG call, record a
-    /// false `{}` announcement into the history, and collide in Agent's name+args dupCache
+    /// false `{}` announcement into the history, and be coalesced by Agent's name+args key
     /// with any other truncated call to the same tool. Empty arguments stay `{}` - that is a
     /// legitimate no-argument call.
     ///

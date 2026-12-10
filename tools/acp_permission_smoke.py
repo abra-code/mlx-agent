@@ -25,7 +25,7 @@
 #   7. A permission answer that arrives AFTER the session was replaced does not write a grant
 #      into the new session.
 #   8. Not a permission property, but this is the only harness that scripts a model turn against
-#      real MCP tools: an identical repeat call in one turn is short-circuited, not run twice.
+#      real MCP tools: an identical repeat call in one turn runs again, for a fresh result.
 #
 # EVERY check asserts the tool's OUTCOME, not just the number of permission requests. Counting
 # requests alone cannot tell a standing ALLOW from a standing DENY: both are "no round-trip",
@@ -34,7 +34,8 @@
 #
 # Usage: python3 tools/acp_permission_smoke.py /path/to/mlx-agent
 #        (run from the repo root - it imports tools/acp_smoke.py by relative path)
-#        (needs an interpreter that can run `-m mcp_server_time` - see INTERPRETER below)
+#        (needs an interpreter that can run `-m mcp_server_time` - see INTERPRETER below - or
+#        MLX_AGENT_SMOKE_TIME_MCP=/path/to/time-mcp, the native server with the same tools)
 # Exit code = number of failed checks (0 = all good). "Could not run at all" also exits 2, so
 # read stderr to tell that apart from two failures; either way it is not a pass.
 
@@ -156,6 +157,20 @@ def main():
     # on "unknown tool". which() only SEARCHES when the value has no separator; anything with a
     # "/" it merely validates (exists, executable, not a directory) and returns unchanged, so
     # abspath follows it. The pair makes the probe test the exact string that gets spawned.
+    # MLX_AGENT_SMOKE_TIME_MCP: a native time server instead, such as time-mcp
+    # (github.com/abra-code/time-mcp), which has the same two tools, the same arguments and the
+    # same --local-timezone option. With it set, no Python package is needed or probed.
+    native = os.environ.get("MLX_AGENT_SMOKE_TIME_MCP")
+    if native:
+        native_path = shutil.which(native)
+        if not native_path:
+            print(f"MLX_AGENT_SMOKE_TIME_MCP={native}: not an executable file, and not on PATH",
+                  file=sys.stderr)
+            sys.exit(2)
+        server_cmd = [os.path.abspath(native_path)]
+    else:
+        server_cmd = None
+
     want = os.environ.get("MLX_AGENT_SMOKE_PYTHON") or sys.executable
     found = shutil.which(want)
     py = os.path.abspath(found) if found else ""  # guarded: abspath("") is the cwd
@@ -187,7 +202,7 @@ def main():
         # A nonexistent path raises rather than returning non-zero, and that is the likeliest
         # way to misconfigure the override - so the instructions below must survive it.
         bad, why = 1, [str(e)]
-    if bad:
+    if bad and not server_cmd:  # a native server needs no interpreter
         # Every probe failure above names itself on stderr, so silence here means the thing being
         # run is not the interpreter it claims to be: it exited non-zero, or died on a signal
         # (which leaves no stderr either - the "Killed: 9" line comes from a shell, and there is
@@ -205,8 +220,9 @@ def main():
 
     cfg = {"servers": [{
         "name": "time",
-        "command": py,
-        "args": ["-m", "mcp_server_time", "--local-timezone", "America/New_York"],
+        "command": server_cmd[0] if server_cmd else py,
+        "args": (["--local-timezone", "America/New_York"] if server_cmd
+                 else ["-m", "mcp_server_time", "--local-timezone", "America/New_York"]),
         # Force BOTH tools gated. mcp_server_time is read-only in reality; gatedTools is a
         # config decision, which is exactly what lets this test use a real MCP server.
         "gatedTools": ["get_current_time", "convert_time"],
@@ -389,11 +405,11 @@ def main():
     check("a stale answer does not grant into the NEW session", len(seen) == 1 and ran(upd),
           f"requests={len(seen)}")
 
-    # 8. The duplicate-call short-circuit. Not about permissions, but this is the only harness
-    # that scripts a model turn against REAL MCP tools (openai_wire_smoke.py scripts turns too,
-    # with no servers), and the guardrail is otherwise untested - it was rewritten
-    # when the dup cache moved out of runTurn into Agent state (Foundation Models dispatches
-    # tools concurrently, so a runTurn local could not hold it any more).
+    # 8. A repeated call runs again. Not about permissions, but this is the only harness that
+    # scripts a model turn against REAL MCP tools (openai_wire_smoke.py scripts turns too, with no
+    # servers). There used to be a per-turn cache that answered a repeat with the first result,
+    # which fed a model polling a running build the same stale answer every time; now every
+    # call runs, and only identical calls running at the same moment share one run.
     script.clear()
     script.append(dup_tool_call_response("convert_time", CONVERT_ARGS))
     script.append(text_response())
@@ -410,9 +426,12 @@ def main():
     r = agent.send("session/prompt",
                    {"sessionId": sid, "prompt": [{"type": "text", "text": "convert twice"}]})
     agent.await_response(r, on_update=on_dup, timeout=90)
-    shorted = [o for o in outputs if "duplicate call short-circuited" in o]
-    check("an identical repeat call is short-circuited, not run twice",
-          len(outputs) == 2 and len(shorted) == 1,
+    # Both markers: the old cache's, and the one a call that joined an identical call in flight
+    # carries now. Checking only the old one would pass whatever happened.
+    shorted = [o for o in outputs
+               if "duplicate call short-circuited" in o or "shared with an identical call" in o]
+    check("an identical repeat call runs again rather than reusing the first result",
+          len(outputs) == 2 and len(shorted) == 0,
           f"completed={len(outputs)} shortCircuited={len(shorted)}")
 
     agent.close()

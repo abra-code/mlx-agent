@@ -8,10 +8,13 @@
 //   the result back -> repeat until the model stops calling tools.
 //
 // Guardrails the library's internal loop does NOT provide, enforced here:
-//   - max tool iterations per prompt (stops a model that loops forever)
+//   - loop detection: quick rounds that repeat the same calls with the same results stop the
+//     turn (ToolLoopWatch); an optional cap on rounds per prompt, off by default
 //   - per-tool-call timeout
 //   - result truncation to a byte budget (bounds memory on huge tool output)
-//   - duplicate-call short-circuit (same name+args in one turn returns the cached result)
+//   - in-flight coalescing: identical calls running at the same moment share one run. Every
+//     other call runs: a repeat after time has passed (polling a build, rereading a file the
+//     model just edited) must see the world as it is now, so results are never reused.
 //
 // Streaming and the permission round-trip go through AgentDelegate so the same loop
 // serves both the ACP server (streams session/update, asks the client) and --oneshot
@@ -24,7 +27,24 @@ import MLXLMCommon
 // MARK: - Guardrails
 
 struct AgentGuardrails: Sendable {
-    var maxToolIterations: Int = 10
+    /// Model/tool rounds per turn, 0 for no cap (the default). What stops a looping model is the
+    /// repeat rule below. This was 10 and the everyday stop, which interrupted good models every
+    /// ten rounds of real work; an agent left to work overnight needs no count at all.
+    var maxToolIterations: Int = 0
+    /// Quick rounds in a row that only repeat recent calls with the same results end the turn
+    /// (ToolLoopWatch). Generous on purpose: the turn ends once the loop is beyond doubt.
+    var maxQuickRepeats: Int = 10
+    /// Repeating rounds in a row, however slow, that end the turn: a tool hanging until its
+    /// timeout with the same error, a poll of a hung build that never prints again.
+    var maxRepeats: Int = 50
+    /// How many recent rounds a call is compared against (ToolLoopWatch.window).
+    var repeatWindow: Int = 10
+    /// A round whose tools took longer than this is waiting, not spinning: it counts only toward
+    /// `maxRepeats`. A poll behind a `sleep`, a long build step.
+    var quickRoundSeconds: Double = 10
+    /// The Foundation Models backend's cap on calls in one pass. It cannot see rounds, and its
+    /// 4096-token window fills within a few calls, so it keeps the old number.
+    static let foundationCallsPerPass = 10
     var toolTimeout: TimeInterval = 60
     var resultByteBudget: Int = 32_768
 }
@@ -72,18 +92,18 @@ enum ToolRunOutcome: Sendable {
 /// from inside `respond`/`streamResponse`, and the result is folded into the answer before the
 /// stream continues. There is no mode that surfaces the call for external dispatch. So instead
 /// of the loop pulling calls out, the backend is handed a runner that reaches back INTO the
-/// loop's guardrails - permission gate, timeout, truncation, dedup - and the interception point
-/// moves from `runTurn` to inside the pass.
+/// loop's guardrails - permission gate, timeout, truncation, coalescing - and the interception
+/// point moves from `runTurn` to inside the pass.
 ///
 /// MLXBackend and OpenAIBackend do not conform, and `GenerationBackend` is untouched: this is
 /// purely additive, so the ordinary path is exactly as it was.
 protocol InternalToolDispatchingBackend: AnyObject {
     /// - Parameter maxCallsPerPass: the iteration cap, enforced by the backend because only it
-    ///   knows where a pass begins. It is `AgentGuardrails.maxToolIterations`, passed rather than
-    ///   duplicated so the number cannot drift - but note that the UNIT differs by necessity. On
-    ///   the loop path it bounds ROUNDS, and a round can carry several calls; here there are no
-    ///   rounds to count, so it bounds calls. The same setting is therefore stricter on this
-    ///   backend, which suits a 4096-token window.
+    ///   knows where a pass begins. It is `AgentGuardrails.foundationCallsPerPass`, or
+    ///   `AgentGuardrails.maxToolIterations` when that is set lower - and note that the UNIT
+    ///   differs by necessity. On the loop path a cap bounds ROUNDS, and a round can carry several
+    ///   calls; here there are no rounds to count, so it bounds calls, and a 4096-token window
+    ///   could not hold many of them.
     func installToolRunner(
         maxCallsPerPass: Int,
         _ runner: @escaping @Sendable (ToolCall) async -> ToolRunOutcome)
@@ -105,25 +125,32 @@ final class Agent: @unchecked Sendable {
     private let guardrails: AgentGuardrails
     weak var delegate: AgentDelegate?
 
-    /// Duplicate-call short-circuit, scoped to one turn.
+    /// In-flight coalescing: identical calls running at the same moment share one run.
     ///
-    /// It used to be a `runTurn` local, which was both simpler and enough - the loop dispatched
-    /// every call itself, in order. It is Agent state now because on an
-    /// `InternalToolDispatchingBackend` the calls arrive from inside a pass, where `runTurn` has
-    /// no frame to hold them in. The lifetime is unchanged (cleared at the top of every turn).
+    /// Only Foundation Models needs it: it enters tool calls CONCURRENTLY - measured, three at
+    /// once - and on an `InternalToolDispatchingBackend` the calls arrive from inside a pass, so
+    /// this is Agent state rather than a `runTurn` local. `withTimeout` cannot be cancelled, so a
+    /// call can outlive the turn that started it; `turnEpoch` keeps a new turn from joining it.
     ///
-    /// Moving it out of the frame is what makes the rest of this necessary. Foundation Models
-    /// enters tool calls CONCURRENTLY - measured, three at once - so the cache is now written by
-    /// several calls at a time, and `withTimeout` cannot be cancelled, so a call can outlive the
-    /// turn that started it. `inFlight` keeps identical concurrent calls down to one trip to the
-    /// server; `turnEpoch` keeps a straggler from writing into the turn that followed it.
+    /// There used to be a per-turn cache of finished results as well, answering any repeat of a
+    /// call with the first result. It answered a model polling a running build with the build's
+    /// state at its first check, every time, and a model rerunning `make` after an edit with the
+    /// errors from before it - a loop made by the agent itself. Repeats now run; ToolLoopWatch is
+    /// what stops a model that repeats without getting anywhere.
     private let dupLock = NSLock()
-    private var dupCache: [String: String] = [:]
+    /// Numbers the calls of a turn, to name one that arrived without an id. Reset per turn.
+    private var callSerial = 0
     private var inFlight: Set<String> = []
     private var dupWaiters: [String: [CheckedContinuation<DispatchResult, Never>]] = [:]
     /// The last outcome per in-flight key, success or failure, for a waiter that registers just
-    /// after the owner released. Keyed like `inFlight` (turn-qualified) and cleared per turn.
+    /// after the owner released. Keyed like `inFlight` (turn-qualified), and kept only while a
+    /// call that found the key in flight has yet to register (`pendingJoins`): with no round cap a
+    /// turn can run all night, and keeping every distinct call's result (up to `resultByteBudget`
+    /// each) until the turn ends would grow without bound for nothing - a sequential backend
+    /// never has a joiner at all.
     private var lastOutcomes: [String: DispatchResult] = [:]
+    /// Calls that claimed `.joining` but have not yet registered in `joinInFlight`, per key.
+    private var pendingJoins: [String: Int] = [:]
     private var turnEpoch = 0
 
     init(backend: GenerationBackend, registry: MCPToolRegistry?, guardrails: AgentGuardrails) {
@@ -134,7 +161,11 @@ final class Agent: @unchecked Sendable {
         // Weak on purpose, and load-bearing: the agent owns the backend, so a strong capture
         // here would be a retain cycle that keeps both alive for the life of the process.
         (backend as? InternalToolDispatchingBackend)?
-            .installToolRunner(maxCallsPerPass: guardrails.maxToolIterations) { [weak self] call in
+            .installToolRunner(
+                maxCallsPerPass: guardrails.maxToolIterations > 0
+                    ? min(guardrails.maxToolIterations, AgentGuardrails.foundationCallsPerPass)
+                    : AgentGuardrails.foundationCallsPerPass
+            ) { [weak self] call in
                 guard let self else { return .result("{\"error\": \"agent went away\"}") }
                 return await self.runToolForBackend(call)
             }
@@ -153,32 +184,43 @@ final class Agent: @unchecked Sendable {
         var messages = input
         var iteration = 0
         // A new turn, and a new epoch: anything still in flight from the last one keeps running
-        // (nothing can stop it) but can no longer write into this turn's cache.
+        // (nothing can stop it) but no call of this turn can join it.
         dupLock.withLock {
-            dupCache.removeAll()
+            callSerial = 0
             // `inFlight` and `dupWaiters` are deliberately NOT cleared: a straggler still owns
             // its key and must be able to release it. They are turn-qualified instead, so this
-            // turn cannot collide with what is left of the last one. `lastOutcomes` is bounded
-            // the same way, and dropped here so it cannot grow for the life of the session.
-            lastOutcomes.removeAll()
+            // turn cannot collide with what is left of the last one. `lastOutcomes` and
+            // `pendingJoins` are the same, and empty themselves as each joiner registers.
             turnEpoch += 1
         }
         var totalTokens = 0
         var genTokens = 0       // output tokens across this turn's model responses
         var genTime = 0.0       // decode time across them, for tokens/sec
         let splitter = ThinkSplitter()
+        var loopWatch = ToolLoopWatch(
+            maxQuickRepeats: guardrails.maxQuickRepeats, maxRepeats: guardrails.maxRepeats,
+            window: guardrails.repeatWindow)
+
+        // Ends the turn early with a note to the reader. Both stops come after the last round was
+        // dispatched and before the pass that would feed its results back, so the model never
+        // sees them. The backend drops the unanswered announcement before the next turn
+        // (`stripUnansweredToolCalls`, `reconcileHistory`), so the history stays renderable; a
+        // reply of "continue" resumes from the rounds before the last one.
+        func stopEarly(_ note: String) -> TurnOutcome {
+            delegate?.agentEmitText(kind: .message, "\n[\(note)]\n")
+            delegate?.agentTurnUsage(
+                totalTokens: totalTokens,
+                tokensPerSecond: genTime > 0 ? Double(genTokens) / genTime : 0)
+            return .stop(reason: "max_turn_requests")
+        }
 
         while true {
             if Task.isCancelled { return .cancelled }
 
-            if iteration >= guardrails.maxToolIterations {
-                delegate?.agentEmitText(
-                    kind: .message,
-                    "\n[reached the tool-call limit of \(guardrails.maxToolIterations); stopping]\n")
-                delegate?.agentTurnUsage(
-                    totalTokens: totalTokens,
-                    tokensPerSecond: genTime > 0 ? Double(genTokens) / genTime : 0)
-                return .stop(reason: "max_turn_requests")
+            if guardrails.maxToolIterations > 0 && iteration >= guardrails.maxToolIterations {
+                return stopEarly(
+                    "stopped after \(guardrails.maxToolIterations) rounds of tool calls in one turn;"
+                        + " reply to let the model continue")
             }
             iteration += 1
 
@@ -246,6 +288,10 @@ final class Agent: @unchecked Sendable {
                 return .stop(reason: "end_turn")
             }
 
+            // The round is judged by what came back as well as what was asked, and by how long its
+            // tools took (ToolLoopWatch), so it is recorded after dispatch.
+            var roundKeys: [String] = []
+            let roundStart = ContinuousClock.now
             for call in pendingCalls {
                 if Task.isCancelled { return .cancelled }
                 switch await dispatch(call) {
@@ -253,7 +299,20 @@ final class Agent: @unchecked Sendable {
                     return .cancelled
                 case .result(let text):
                     messages.append(.tool(text, id: call.id))
+                    roundKeys.append(callKey(call) + "\u{1}" + text)
                 }
+            }
+            let roundTime = ContinuousClock.now - roundStart
+
+            // A cancel that lands after the last dispatch returned must still end the turn as
+            // `cancelled`, which ACP requires after session/cancel - the same order as the check
+            // at the top of the loop.
+            if Task.isCancelled { return .cancelled }
+            let quick = roundTime < .seconds(guardrails.quickRoundSeconds)
+            if loopWatch.record(round: roundKeys, quick: quick) {
+                return stopEarly(
+                    "stopped: the model made the same tool calls with the same results"
+                        + " \(loopWatch.repeatedRounds) rounds in a row; reply to let it try again")
             }
         }
     }
@@ -269,12 +328,12 @@ final class Agent: @unchecked Sendable {
     /// applies, reachable from inside a pass.
     ///
     /// Deliberately thin. Everything that could drift between the two paths - the gate, the
-    /// timeout, the byte budget, the dedup, every delegate notification - stays in `dispatch`,
-    /// so a client cannot tell which backend answered by watching the wire.
+    /// timeout, the byte budget, the coalescing, every delegate notification - stays in
+    /// `dispatch`, so a client cannot tell which backend answered by watching the wire.
     ///
     /// Two things it does that `runTurn` does for its own path. It checks cancellation, which the
     /// loop does before every dispatch and nothing else would do here. And it stamps the turn, so
-    /// a call still in flight when its turn ends cannot write into the next one - measured: the
+    /// a call still in flight when its turn ends cannot be joined by the next one - measured: the
     /// framework enters tool calls CONCURRENTLY (three at once for a three-city prompt), and
     /// `withTimeout` is deliberately uncancellable, so a straggler outliving its turn is ordinary
     /// rather than exotic.
@@ -289,46 +348,46 @@ final class Agent: @unchecked Sendable {
     private func dispatch(_ call: ToolCall, epoch: Int? = nil) async -> DispatchResult {
         let name = call.function.name
         let rawInput = prettyArguments(call)
-        let dupKey = name + "\u{1}" + rawInput
+        let dupKey = callKey(call)
 
-        // Read the cache and claim the key in ONE acquisition. Splitting them lets two identical
-        // concurrent calls both miss and both run the tool, which is the guardrail failing in the
-        // exact case it exists for. Sequential backends never take the `.joining` branch - there
+        // Check and claim the key in ONE acquisition. Splitting them lets two identical concurrent
+        // calls both miss and both run the tool, which is the coalescing failing in the exact
+        // case it exists for. Sequential backends never take the `.joining` branch - there
         // is only ever one call in flight - so this costs them nothing.
         //
-        // The IN-FLIGHT key carries the turn; the cache key does not. Without that, coalescing
-        // would reopen the cross-turn channel the epoch closes: a straggler from a cancelled turn
-        // holds its key for up to the tool timeout, so the next turn's identical call would wait
-        // on a dead turn's work and adopt its result - or its CANCELLATION, silently cancelling a
+        // The in-flight key carries the turn. Without that, coalescing would open a cross-turn
+        // channel: a straggler from a cancelled turn holds its key for up to the tool timeout,
+        // so the next turn's identical call would wait on a dead turn's work and adopt its result - or its CANCELLATION, silently cancelling a
         // turn because of a permission answer given in the previous one. A new turn now never
         // joins an old owner; it starts its own.
         let claimKey = "\(epoch ?? dupLock.withLock { turnEpoch })\u{1}\(dupKey)"
         let claim: DupClaim = dupLock.withLock {
-            let seen = dupCache.count
-            if let cached = dupCache[dupKey] { return .cached(cached, seen) }
-            if inFlight.contains(claimKey) { return .joining(seen) }
+            callSerial += 1
+            let seen = callSerial
+            if inFlight.contains(claimKey) {
+                pendingJoins[claimKey, default: 0] += 1
+                return .joining(seen)
+            }
             inFlight.insert(claimKey)
-            // A new owner supersedes the last one's recorded outcome, so this holds at most one
-            // entry per distinct call in a turn rather than accumulating results - and a tool
-            // result can be up to `resultByteBudget`, which is 32 KB by default.
+            // A new owner supersedes the last one's recorded outcome. A joiner still pending on
+            // the old one finds this owner in flight and waits for it instead.
             lastOutcomes.removeValue(forKey: claimKey)
             return .owner(seen)
         }
         let toolCallID = call.id ?? "tc-\(name)-\(claim.seen)"
 
-        func shortCircuit(_ text: String) -> DispatchResult {
+        // A call that joined an identical one running at the same moment: reported on the wire
+        // like any other, with the shared result.
+        func joined(_ text: String) -> DispatchResult {
             delegate?.agentToolCallStarted(
                 id: toolCallID, title: name, kind: toolKind(name), rawInput: rawInput)
             delegate?.agentToolCallFinished(
                 id: toolCallID, status: "completed",
-                output: text + "\n[duplicate call short-circuited]")
+                output: text + "\n[shared with an identical call made at the same moment]")
             return .result(text)
         }
 
         switch claim {
-        // Identical name+args already answered this turn.
-        case .cached(let text, _):
-            return shortCircuit(text)
         // Identical name+args running RIGHT NOW. Wait for it instead of calling the server a
         // second time, and report whatever it got - including a cancellation, which must not
         // become a result just because this call arrived second.
@@ -343,7 +402,7 @@ final class Agent: @unchecked Sendable {
                 delegate?.agentToolCallFinished(
                     id: toolCallID, status: "failed", output: "[canceled by user]")
                 return .cancelled
-            case .result(let text): return shortCircuit(text)
+            case .result(let text): return joined(text)
             }
         case .owner:
             break
@@ -419,32 +478,21 @@ final class Agent: @unchecked Sendable {
         }
 
         delegate?.agentToolCallFinished(id: toolCallID, status: status, output: output)
-        if status == "completed" {
-            dupLock.withLock {
-                // Only into the turn this call belongs to. A tool that outlives its turn -
-                // routine here, since the framework dispatches concurrently and `withTimeout` is
-                // uncancellable - would otherwise seed the NEXT conversation's cache with a
-                // result from a turn the user cancelled, and the client would be told the answer
-                // was a duplicate of something it never saw.
-                if epoch == nil || epoch == turnEpoch { dupCache[dupKey] = output }
-            }
-        }
         outcome = .result(output)
         return outcome
     }
 
     // MARK: - In-flight coalescing
 
-    /// What claiming a dup key found. `seen` is only for naming a tool call that arrived
-    /// without an id, and preserves the previous numbering.
+    /// What claiming an in-flight key found. `seen` is only for naming a tool call that arrived
+    /// without an id.
     private enum DupClaim {
-        case cached(String, Int)
         case joining(Int)
         case owner(Int)
 
         var seen: Int {
             switch self {
-            case .cached(_, let n), .joining(let n), .owner(let n): return n
+            case .joining(let n), .owner(let n): return n
             }
         }
     }
@@ -457,17 +505,18 @@ final class Agent: @unchecked Sendable {
             // calling task and has not suspended yet, so resuming it only records a value - it
             // cannot run anything that comes back for this lock.
             dupLock.withLock {
+                let stillPending = (pendingJoins[key] ?? 1) - 1
+                pendingJoins[key] = stillPending > 0 ? stillPending : nil
                 // Re-check inside the lock: the owner can finish between the claim above and
                 // this registration, and a waiter added after the release would never be woken.
                 guard inFlight.contains(key) else {
                     // Lost the race: the owner released between the claim and here. Its outcome
                     // is recorded whether it succeeded or FAILED, so a waiter that arrives
-                    // microseconds late gets the same answer as one that arrived in time -
-                    // reading `dupCache` instead would hand it a synthetic error whenever the
-                    // tool had failed, since only successes are cached.
-                    continuation.resume(
-                        returning: lastOutcomes[key]
-                            ?? .result("{\"error\": \"duplicate tool call produced no result\"}"))
+                    // microseconds late gets the same answer as one that arrived in time.
+                    let outcome = lastOutcomes[key]
+                        ?? .result("{\"error\": \"duplicate tool call produced no result\"}")
+                    if stillPending <= 0 { lastOutcomes.removeValue(forKey: key) }
+                    continuation.resume(returning: outcome)
                     return
                 }
                 dupWaiters[key, default: []].append(continuation)
@@ -479,7 +528,8 @@ final class Agent: @unchecked Sendable {
     private func releaseInFlight(_ key: String, outcome: DispatchResult) {
         let waiting: [CheckedContinuation<DispatchResult, Never>] = dupLock.withLock {
             inFlight.remove(key)
-            lastOutcomes[key] = outcome
+            // Only for a joiner that has claimed but not yet registered; it removes the entry.
+            if pendingJoins[key] != nil { lastOutcomes[key] = outcome }
             return dupWaiters.removeValue(forKey: key) ?? []
         }
         // Outside the lock. Resuming is cheap, but a continuation resumes its task, and holding
@@ -507,6 +557,12 @@ func toolKind(_ name: String) -> String {
     if n.contains("fetch") || n.contains("http") || n.contains("web") { return "fetch" }
     if n.contains("read") || n.contains("list") || n.contains("cat") { return "read" }
     return "other"
+}
+
+/// One call's identity: its tool name and its arguments as stable JSON. In-flight coalescing and
+/// the loop watch key on the same thing, so "the same call" means one thing in both.
+func callKey(_ call: ToolCall) -> String {
+    call.function.name + "\u{1}" + prettyArguments(call)
 }
 
 /// Pretty-print a tool call's arguments as stable JSON for the `rawInput` panel.

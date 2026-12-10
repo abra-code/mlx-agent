@@ -19,9 +19,9 @@
 // reading on. The framework calls tools ITSELF from inside respond/streamResponse and has no
 // mode that surfaces a call for external dispatch, so Agent's loop cannot drive this backend.
 // Instead the loop hands it a runner (see InternalToolDispatchingBackend) and the bridged tools
-// reach back into it, which puts the permission gate, timeout, truncation and dedup on exactly
-// the same code as every other backend. Consequences: a turn is ONE pass, no .toolCall events
-// are ever emitted, and the iteration cap is enforced here rather than by the loop. See
+// reach back into it, which puts the permission gate, timeout, truncation and coalescing on
+// exactly the same code as every other backend. Consequences: a turn is ONE pass, no .toolCall
+// events are ever emitted, and the iteration cap is enforced here rather than by the loop. See
 // FoundationTools.swift.
 
 import AgentDigest
@@ -51,8 +51,8 @@ final class FoundationBackend: GenerationBackend, InternalToolDispatchingBackend
     /// pass - so a nil runner means tools were configured on a backend no agent is driving,
     /// and the tool set is simply not built.
     private var toolRunner: (@Sendable (ToolCall) async -> ToolRunOutcome)?
-    /// `AgentGuardrails.maxToolIterations`, arriving with the runner. The default is only what
-    /// stands until then; nothing dispatches before the install.
+    /// `AgentGuardrails.maxToolIterations`, at most `foundationCallsPerPass`, arriving with the
+    /// runner. The default is only what stands until then; nothing dispatches before the install.
     private var maxToolCallsPerPass = 10
     /// Reset at the top of every pass. Counts what the MODEL asked for, including calls the
     /// permission gate went on to deny - a model looping on a tool it is not allowed to use is

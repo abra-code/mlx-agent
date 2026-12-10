@@ -81,15 +81,22 @@ agent may read at any moment) and sends the signal.
 
 ## Guardrails
 
-Per-turn tool behavior is bounded (all CLI-configurable):
+Per-turn tool behavior is bounded (the limits below are CLI-configurable):
 
-- `--max-tool-iters <n>` (default 10) - max model/tool passes per turn.
+- `--max-tool-iters <n>` (default 0, no cap) - max model/tool passes per turn. An agent can be
+  left to work for hours; a cap is only for those who want one.
 - `--tool-timeout <sec>` (default 60) - per-tool-call timeout.
 - `--tool-result-bytes <n>` (default 32768) - tool results larger than this are truncated
   before being fed back to the model.
 
-A duplicate tool call (same name and arguments within one turn) short-circuits to the
-cached result without re-dispatching.
+A model that loops is stopped whatever the cap. A round repeats when its every call - same
+tool, same arguments, same result - matches one from the last 10 rounds. Ten quick repeating
+rounds in a row (tools done within 10 seconds) end the turn, and so do 50 in a row of any
+speed (a tool hanging until its timeout, a poll of a hung build); a reply lets the model try
+again. The counts are generous on purpose: a turn ends only once the loop is beyond doubt.
+Polling a running build is never stopped while its output changes, nor rereading files long
+after the first read. Every call runs: a repeat always gets a fresh
+result, and only identical calls made at the same moment share one run.
 
 ## Example
 

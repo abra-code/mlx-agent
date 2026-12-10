@@ -26,7 +26,7 @@
 // TOOL CALLS ARRIVE CONCURRENTLY. Measured: a prompt naming three cities entered three `call`
 // bodies in the same microsecond, and the pass took as long as the slowest rather than their sum.
 // Nothing here is serialized by the framework, so anything the runner reaches has to be safe for
-// simultaneous calls - see the dedup coalescing in Agent.dispatch.
+// simultaneous calls - see the in-flight coalescing in Agent.dispatch.
 
 import Foundation
 import MLXLMCommon
@@ -76,7 +76,7 @@ struct BridgedToolSpec {
         let description: String
         let parameters: GenerationSchema
         /// Reaches into `Agent.runToolForBackend`, which is where the permission gate, the
-        /// timeout, the byte budget and the dedup live. Installed by Agent; never nil in
+        /// timeout, the byte budget and the coalescing live. Installed by Agent; never nil in
         /// practice, but the backend builds tools before it is handed one, so it is optional
         /// state on the backend rather than here.
         let runner: @Sendable (ToolCall) async -> ToolRunOutcome

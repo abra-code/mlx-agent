@@ -241,8 +241,8 @@ What differs is who is in charge. The framework calls tools ITSELF inside
 `respond`/`streamResponse` and offers no mode that surfaces a call for external dispatch, so the
 agent's loop cannot drive this backend. The bridge inverts the arrangement instead: the loop hands
 the backend a runner, and each bridged tool calls back into it - so the permission gate, the
-per-call timeout, the result-size budget and the duplicate-call short-circuit are literally the
-same code that serves MLX and llama-server.
+per-call timeout, the result-size budget and the coalescing of identical concurrent calls are
+literally the same code that serves MLX and llama-server.
 
 The differences are in timing and bounds rather than in the shape of what a client receives:
 
@@ -259,7 +259,9 @@ The differences are in timing and bounds rather than in the shape of what a clie
   pass. Nothing can halt the framework mid-answer without discarding it, so past the cap a tool
   call returns `{"error": "tool call limit reached; answer with what you have"}` to the model
   rather than stopping the turn. The model is told, and the log records it - but nothing goes on
-  the wire for a refused call, so a model looping past the cap is visible only in stderr.
+  the wire for a refused call, so a model looping past the cap is visible only in stderr. The cap
+  counts CALLS rather than rounds and is 10 per pass, or `--max-tool-iters` when that is set
+  lower; with no rounds to compare, the loop stop of the other backends does not apply here.
 - **Tool results are clamped: 1500 bytes per call, 6000 per attempt.** `--tool-result-bytes`
   defaults to 32 KB, which is eight times this model's entire window: a 31 KB result throws
   `exceededContextWindowSize` before the model reads a word of it, and no condensation can

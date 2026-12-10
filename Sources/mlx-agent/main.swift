@@ -791,7 +791,10 @@ func usage() {
                                    (default: unset/off)
 
         GUARDRAILS:
-          --max-tool-iters <n>     max tool passes per turn (default: 10)
+          --max-tool-iters <n>     max tool passes per turn, 0 for no cap (default: 0).
+                                   A model making the same calls with the same results
+                                   10 quick rounds running (or 50 of any speed) is
+                                   stopped regardless
           --tool-timeout <sec>     per-tool-call timeout (default: 60)
           --tool-result-bytes <n>  max tool result bytes fed back (default: 32768)
 
@@ -988,7 +991,7 @@ func parseGenConfig(_ args: [String]) -> GenConfig {
 
 func parseGuardrails(_ args: [String]) -> AgentGuardrails {
     var g = AgentGuardrails()
-    if let v = intOption("--max-tool-iters", in: args) { g.maxToolIterations = max(1, v) }
+    if let v = intOption("--max-tool-iters", in: args) { g.maxToolIterations = max(0, v) }
     if let v = doubleOption("--tool-timeout", in: args) { g.toolTimeout = max(1, v) }
     if let v = intOption("--tool-result-bytes", in: args) { g.resultByteBudget = max(256, v) }
     return g

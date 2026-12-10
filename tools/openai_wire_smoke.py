@@ -36,12 +36,14 @@ script = []                 # queued responses, one per call
 def sse(chunks):
     return "".join(f"data: {json.dumps(c)}\n\n" for c in chunks) + "data: [DONE]\n\n"
 
-def tool_call_response(preamble="Let me check. "):
+def tool_call_response(preamble="Let me check. ", timezone="America/New_York"):
     """An assistant turn that emits one tool call, split across deltas like llama-server.
 
     `preamble=""` is the realistic text-less announcement (models routinely call a tool with
     no preamble). It matters: with no text, an announcement stripped as unanswered loses its
     whole message, so the turn's user message ends up adjacent to the next one.
+
+    `timezone` is the call's one argument: vary it to make each call a new one.
     """
     return sse([
         {"choices": [{"delta": {"content": preamble}, "finish_reason": None}]},
@@ -51,7 +53,7 @@ def tool_call_response(preamble="Let me check. "):
         {"choices": [{"delta": {"tool_calls": [
             {"index": 0, "function": {"arguments": '{"timezone"'}}]}, "finish_reason": None}]},
         {"choices": [{"delta": {"tool_calls": [
-            {"index": 0, "function": {"arguments": ': "America/New_York"}'}}]}, "finish_reason": None}]},
+            {"index": 0, "function": {"arguments": ': ' + json.dumps(timezone) + '}'}}]}, "finish_reason": None}]},
         {"choices": [{"delta": {}, "finish_reason": "tool_calls"}],
          "usage": {"prompt_tokens": 10, "completion_tokens": 5}},
     ])
@@ -297,6 +299,45 @@ def main():
                   f"tool_calls={assistant.get('tool_calls') if assistant else None}")
         finally:
             agent5.close()
+
+        # The loop guard. A model that keeps making NEW calls works on with no round cap (the old
+        # fixed cap was 10; building a project takes dozens). One that repeats a call and gets the
+        # same answer quickly (no MCP servers here, so every call gets the same refusal) is stopped
+        # after ten repeats. Default guardrails: no --max-tool-iters.
+        agent6 = Agent([sys.argv[1], "acp", "--backend", "openai", "--base-url", base])
+        try:
+            agent6.await_response(agent6.send("initialize", {"protocolVersion": 1}), timeout=30)
+            sid6 = agent6.await_response(agent6.send("session/new", {"cwd": "/tmp", "mcpServers": []}),
+                                         timeout=30)["result"]["sessionId"]
+
+            requests_seen.clear()
+            script.clear()
+            for n in range(120):
+                script.append(tool_call_response(preamble="", timezone=f"Etc/GMT+{n}"))
+            script.append(text_response("All done."))
+            r = agent6.await_response(agent6.send("session/prompt", {
+                "sessionId": sid6, "prompt": [{"type": "text", "text": "check 120 zones"}]}),
+                on_update=collect_updates({}), timeout=120)
+            check("120 rounds of new calls run to the end, with no round cap",
+                  r.get("result", {}).get("stopReason") == "end_turn" and len(requests_seen) == 121,
+                  f"stopReason={r.get('result', {}).get('stopReason')} requests={len(requests_seen)}")
+
+            requests_seen.clear()
+            script.clear()
+            for _ in range(15):
+                script.append(tool_call_response(preamble=""))
+            seen = {}
+            r = agent6.await_response(agent6.send("session/prompt", {
+                "sessionId": sid6, "prompt": [{"type": "text", "text": "what time is it?"}]}),
+                on_update=collect_updates(seen), timeout=120)
+            check("the same call repeated ten quick rounds running ends the turn",
+                  r.get("result", {}).get("stopReason") == "max_turn_requests" and len(requests_seen) == 11,
+                  f"stopReason={r.get('result', {}).get('stopReason')} requests={len(requests_seen)}")
+            check("  and says why", "the same tool calls with the same results 10 rounds" in seen.get("agent_message_chunk", ""),
+                  repr(seen.get("agent_message_chunk", "")[-160:]))
+            script.clear()
+        finally:
+            agent6.close()
 
     except Exception as e:
         print(f"[FAIL] exception: {e!r}")
