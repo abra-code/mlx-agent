@@ -236,6 +236,10 @@ final class MCPServer: @unchecked Sendable {
             process.terminate()
             throw MCPConfigError.malformed("could not dup pipe descriptors for \(config.name)")
         }
+        // A write to the stdin of a server that has exited fails with EPIPE instead of raising
+        // SIGPIPE, which would end this process: a request, or the cancel notice for a call
+        // given up on, can be sent after the server died mid-call.
+        _ = fcntl(writeFD, F_SETNOSIGPIPE, 1)
 
         // Any failure after the process is running must terminate the child, or it
         // orphans to launchd. Bound the handshake so a silent server cannot hang us.
@@ -265,6 +269,40 @@ final class MCPServer: @unchecked Sendable {
         } catch {
             process.terminate()
             throw error
+        }
+    }
+
+    /// Call a tool, giving up after `timeout` seconds (`TimeoutError`) or when the calling task
+    /// is canceled (`CancellationError`). Either way the request is withdrawn with the MCP cancel
+    /// notice rather than left running unannounced, which also releases the SDK's pending entry
+    /// for it; and a cancel ends the wait at once, not at the timeout. The notice is advisory:
+    /// the server may finish the work anyway.
+    func callTool(_ name: String, arguments: [String: Value]?, timeout: TimeInterval) async throws
+        -> (content: [MCP.Tool.Content], isError: Bool?)
+    {
+        // A turn already canceled does not start the call. A cancel that lands before the SDK has
+        // registered the request (it does so in a task of its own) finds nothing to withdraw,
+        // and the wait would run to the timeout.
+        try Task.checkCancellation()
+        let client = self.client
+        let request: RequestContext<CallTool.Result> = try await client.callTool(
+            name: name, arguments: arguments)
+        let id = request.requestID
+        // Not awaited: the notice goes down the server's stdin, and a server that has stopped
+        // reading it can fill the pipe, where the write would wait with no bound.
+        let withdraw: @Sendable (String) -> Void = { reason in
+            Task { try? await client.cancelRequest(id, reason: reason) }
+        }
+        do {
+            let result = try await withTaskCancellationHandler {
+                try await withTimeout(timeout) { try await request.value }
+            } onCancel: {
+                withdraw("the turn was canceled")
+            }
+            return (result.content, result.isError)
+        } catch is TimeoutError {
+            withdraw("timed out after \(Int(timeout)) s")
+            throw TimeoutError()
         }
     }
 

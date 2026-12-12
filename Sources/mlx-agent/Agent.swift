@@ -237,8 +237,9 @@ final class Agent: @unchecked Sendable {
     ///
     /// Only Foundation Models needs it: it enters tool calls CONCURRENTLY - measured, three at
     /// once - and on an `InternalToolDispatchingBackend` the calls arrive from inside a pass, so
-    /// this is Agent state rather than a `runTurn` local. `withTimeout` cannot be cancelled, so a
-    /// call can outlive the turn that started it; `turnEpoch` keeps a new turn from joining it.
+    /// this is Agent state rather than a `runTurn` local. A call whose task the framework does not
+    /// cancel can outlive the turn that started it (a canceled one is withdrawn at once,
+    /// MCPServer.callTool); `turnEpoch` keeps a new turn from joining it.
     ///
     /// There used to be a per-turn cache of finished results as well, answering any repeat of a
     /// call with the first result. It answered a model polling a running build with the build's
@@ -453,9 +454,9 @@ final class Agent: @unchecked Sendable {
     /// Two things it does that `runTurn` does for its own path. It checks cancellation, which the
     /// loop does before every dispatch and nothing else would do here. And it stamps the turn, so
     /// a call still in flight when its turn ends cannot be joined by the next one - measured: the
-    /// framework enters tool calls CONCURRENTLY (three at once for a three-city prompt), and
-    /// `withTimeout` is deliberately uncancellable, so a straggler outliving its turn is ordinary
-    /// rather than exotic.
+    /// framework enters tool calls CONCURRENTLY (three at once for a three-city prompt), and a
+    /// call ends early only when its own task is canceled, so a straggler outliving its turn is
+    /// ordinary rather than exotic.
     func runToolForBackend(_ call: ToolCall) async -> ToolRunOutcome {
         if Task.isCancelled { return .cancelled }
         switch await dispatch(call, epoch: dupLock.withLock { turnEpoch }) {
@@ -602,17 +603,27 @@ final class Agent: @unchecked Sendable {
 
         delegate?.agentToolCallProgress(id: toolCallID)
 
+        // A call given up on - timed out, or its turn canceled - is withdrawn with the MCP cancel
+        // notice (MCPServer.callTool). The notice is advisory: a server may finish the work
+        // anyway, so the result the model gets says it may still be running.
         let output: String
         let status: String
         do {
-            let (content, isError) = try await withTimeout(guardrails.toolTimeout) {
-                try await route.server.client.callTool(
-                    name: route.toolName, arguments: mcpArguments(call))
-            }
+            let (content, isError) = try await route.server.callTool(
+                route.toolName, arguments: mcpArguments(call), timeout: guardrails.toolTimeout)
             output = truncateToBudget(joinToolContent(content), guardrails.resultByteBudget)
             status = (isError ?? false) ? "failed" : "completed"
         } catch is TimeoutError {
-            output = "{\"error\": \"tool timed out after \(Int(guardrails.toolTimeout))s\"}"
+            output = errorJSON(
+                "tool timed out after \(Int(guardrails.toolTimeout)) s; the call may still be running")
+            status = "failed"
+        } catch is CancellationError {
+            // Ours when the turn was canceled; otherwise the server sent its own cancel notice
+            // for the request, and the SDK ends the wait the same way.
+            output = errorJSON(
+                Task.isCancelled
+                    ? "tool call canceled; the call may still be running"
+                    : "the server canceled the tool call")
             status = "failed"
         } catch {
             output = errorJSON("tool call failed: \(error.localizedDescription)")
@@ -808,8 +819,8 @@ private final class ResumeGuard: @unchecked Sendable {
 /// detached request task that does not observe the caller's cancellation - a structured
 /// task-group timeout would block at scope exit until the (possibly hung) server replied,
 /// defeating the guardrail. Here the winner resumes the continuation and the loser is
-/// canceled and abandoned (it holds one pending MCP request until the server replies or
-/// the server process is torn down - bounded, one per timed-out call).
+/// canceled and abandoned. For a tool call the caller then withdraws the request with the MCP
+/// cancel notice, which also releases the SDK's pending entry for it.
 func withTimeout<T: Sendable>(
     _ seconds: TimeInterval, _ operation: @escaping @Sendable () async throws -> T
 ) async throws -> T {
