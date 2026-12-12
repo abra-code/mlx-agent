@@ -51,6 +51,7 @@ Clients MUST gate all `session/prime` traffic on this key; agents that do not ad
 
 - REPLACES the session context; not additive. `messages: []` = fresh context (the reset a client should send on New Chat, or when the user opens a saved conversation read-only).
 - Does not generate, does not touch model weights, mode, or the MCP tool registry. Near-instant.
+- Clears the session's "always" permission answers, and decides from the primed messages whether the conversation holds outside content (see `gatedOnlyAfterOutsideContent` in mcp-config.md).
 - KV prefill of the primed history happens lazily on the NEXT `session/prompt` (the engine prefills `[system, history..., user]` in one pass). The first resumed turn pays the prefill latency and its `usage_update` includes the history token count.
 
 ## Optional: `condense`

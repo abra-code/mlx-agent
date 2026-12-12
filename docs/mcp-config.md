@@ -28,6 +28,8 @@ the model. The set of servers is described by a JSON file passed with `--mcp-con
 | `args`       | no       | array of string   | Arguments passed to `command` (argv). Defaults to none. |
 | `env`        | no       | object            | Extra environment variables, merged over the inherited environment. |
 | `gatedTools` | no       | array of string   | Tool names (the server's REAL tool names) that require user permission before each call. |
+| `gatedOnlyAfterOutsideContent` | no | array of string | Of this server's `gatedTools`, the ones that run without asking until the conversation holds outside content, and ask from then on. A name not in `gatedTools` changes nothing. |
+| `outsideContentTools` | no | array of string | Tools whose results bring outside content into the conversation (a web search, a fetched page). A value that is not a list of strings makes every tool of the server count. |
 
 ## Behavior
 
@@ -41,6 +43,19 @@ the model. The set of servers is described by a JSON file passed with `--mcp-con
   `session/request_permission` round-trip before it runs. In `oneshot` mode the answer
   comes from `--auto-permission allow|deny` (default `deny`). All non-gated tools dispatch
   directly.
+- A gated tool also listed in `gatedOnlyAfterOutsideContent` skips that round-trip until the
+  conversation holds outside content: the result of a call to a tool in any server's
+  `outsideContentTools`, whatever its status (an error can quote the page that caused it).
+  From then on it asks, and its prompt title says the conversation now holds content from
+  outside this Mac. The purpose: a host can let tools run unconfirmed while nothing the model
+  read came from outside, and still have a person confirm any call that could send data out
+  once text planted in a page could be steering the model. A reader that knows only
+  `gatedTools` asks every time, so an older mlx-agent never asks less than the host meant.
+- That state belongs to the conversation: `session/new` clears it, `session/prime` computes
+  it from the primed history (a tool result answering a call to an outside-content tool, or
+  to a tool no server offers, counts; a condensed history counts what it was condensed
+  from), and a reload, an idle unload or a model switch keeps it. A `session/new` that
+  arrives while a turn is still running keeps it too, since that turn still holds the content.
 - A server that fails to launch or hand-shake is logged and skipped; its tools are simply
   absent (one broken server does not disable the agent).
 - `mlx-agent tools --mcp-config <json>` introspects a config without loading a model:
@@ -59,7 +74,8 @@ folder: it rewrites the file (write a new file and rename it over the old one, s
 agent may read at any moment) and sends the signal.
 
 - A server whose `command`, `args` and `env` are unchanged keeps running. A change of
-  `gatedTools` alone restarts nothing; the new gating applies to the next call.
+  `gatedTools` (or of the two outside-content lists) alone restarts nothing; the new gating
+  applies to the next call. Outside content already in the conversation stays counted.
 - A server that changed is started anew, and the old process is stopped only once the new
   one answered. If the new one cannot start, the old one keeps serving and the failure is
   logged.

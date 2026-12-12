@@ -20,14 +20,24 @@
 //           "command":    "/abs/path/to/exe",   // required: executable (abs path or on PATH)
 //           "args":       ["--flag", "value"],  // optional: argv passed to command
 //           "env":        { "KEY": "VALUE" },   // optional: added to the inherited environment
-//           "gatedTools": ["write_file", ...]   // optional: tools requiring permission first
+//           "gatedTools": ["write_file", ...],  // optional: tools requiring permission first
+//           "gatedOnlyAfterOutsideContent": [...],  // optional: of gatedTools, those that run
+//                                               // without asking until outside content arrives
+//           "outsideContentTools": [...]        // optional: tools whose results bring outside
+//                                               // content into the conversation
 //         }
 //       ]
 //     }
 //
 // Each server is spawned and its tools are offered to the model. A tool whose REAL
 // name is listed in that server's `gatedTools` triggers a permission round-trip
-// before it is dispatched; all other tools dispatch directly. If two servers export
+// before it is dispatched; all other tools dispatch directly. A gated tool that is also
+// in `gatedOnlyAfterOutsideContent` runs without asking until the conversation holds
+// outside content: the result of a call to any server's `outsideContentTools` (a web
+// search, a fetched page). From then on it asks, so text planted in that content cannot
+// make the model send the conversation's files out unseen. The two lists are separate
+// from `gatedTools` so that a reader that knows only `gatedTools` asks every time,
+// never less. If two servers export
 // the same tool name, the first keeps the bare name and later ones are exposed as
 // "<server>__<tool>" (routing maps the exposed name back to the real one).
 
@@ -60,6 +70,18 @@ struct MCPServerConfig: Sendable {
     let args: [String]
     let env: [String: String]
     let gatedTools: Set<String>
+    /// Of `gatedTools`, the tools that ask only once the conversation holds outside content.
+    /// A name here that is not in `gatedTools` changes nothing: this list can only take a
+    /// prompt away until then, never add one.
+    var gatedOnlyAfterOutsideContent: Set<String> = []
+    /// Tools whose results bring outside content into the conversation.
+    var outsideContentTools: Set<String> = []
+    /// Set when the config's `outsideContentTools` could not be read: then every tool counts.
+    var everyToolBringsOutsideContent = false
+
+    func bringsOutsideContent(_ tool: String) -> Bool {
+        everyToolBringsOutsideContent || outsideContentTools.contains(tool)
+    }
 }
 
 enum MCPConfigError: LocalizedError {
@@ -98,9 +120,28 @@ enum MCPConfigLoader {
             let args = (entry["args"] as? [String]) ?? []
             let env = (entry["env"] as? [String: String]) ?? [:]
             let gated = Set((entry["gatedTools"] as? [String]) ?? [])
-            out.append(
-                MCPServerConfig(
-                    name: name, command: command, args: args, env: env, gatedTools: gated))
+            // A list that is present but not an array of strings is read as empty. For
+            // gatedOnlyAfterOutsideContent that keeps every gated tool asking; for
+            // outsideContentTools it would let content arrive unnoticed, so a malformed one
+            // instead marks every tool of the server as a source.
+            let askLater = Set((entry["gatedOnlyAfterOutsideContent"] as? [String]) ?? [])
+            var sources = Set<String>()
+            var everyToolIsSource = false
+            if let raw = entry["outsideContentTools"] {
+                if let names = raw as? [String] {
+                    sources = Set(names)
+                } else {
+                    everyToolIsSource = true
+                    FileHandle.standardError.write(
+                        Data("[mlx-agent mcp] \(name): outsideContentTools is not a list of names; every tool of the server counts\n".utf8))
+                }
+            }
+            var config = MCPServerConfig(
+                name: name, command: command, args: args, env: env, gatedTools: gated)
+            config.gatedOnlyAfterOutsideContent = askLater.intersection(gated)
+            config.outsideContentTools = sources
+            config.everyToolBringsOutsideContent = everyToolIsSource
+            out.append(config)
         }
         return out
     }
@@ -228,6 +269,15 @@ final class MCPToolRegistry: @unchecked Sendable {
         let server: MCPServer
         let toolName: String  // the server's real tool name
         let gated: Bool
+        /// Gated, but asks only once the conversation holds outside content.
+        let gatedOnlyAfterOutsideContent: Bool
+        /// Its result brings outside content into the conversation.
+        let bringsOutsideContent: Bool
+
+        /// Whether a call must be confirmed, given whether the conversation holds outside content.
+        func asks(outsideContentSeen: Bool) -> Bool {
+            gated && (!gatedOnlyAfterOutsideContent || outsideContentSeen)
+        }
     }
 
     /// A running server with the config that currently applies to it. After a reload that only
@@ -418,7 +468,10 @@ final class MCPToolRegistry: @unchecked Sendable {
                 let exposed = routes[tool.name] == nil ? tool.name : "\(entry.config.name)__\(tool.name)"
                 if routes[exposed] != nil { continue }  // extremely unlikely double collision
                 let gated = entry.config.gatedTools.contains(tool.name)
-                routes[exposed] = Route(server: entry.server, toolName: tool.name, gated: gated)
+                routes[exposed] = Route(
+                    server: entry.server, toolName: tool.name, gated: gated,
+                    gatedOnlyAfterOutsideContent: entry.config.gatedOnlyAfterOutsideContent.contains(tool.name),
+                    bringsOutsideContent: entry.config.bringsOutsideContent(tool.name))
                 specs.append(makeToolSpec(tool, exposedName: exposed))
                 let schema = (try? encoder.encode(tool.inputSchema)).flatMap { String(data: $0, encoding: .utf8) } ?? ""
                 signature.append("\(exposed)\u{0}\(tool.description ?? "")\u{0}\(schema)")

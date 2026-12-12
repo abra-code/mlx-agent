@@ -26,6 +26,11 @@
 #      into the new session.
 #   8. Not a permission property, but this is the only harness that scripts a model turn against
 #      real MCP tools: an identical repeat call in one turn runs again, for a fresh result.
+#   9. gatedOnlyAfterOutsideContent: a gated tool runs without asking until a result of an
+#      outsideContentTools tool is in the conversation, then asks and says why. session/prime
+#      recomputes it from the history (a result of a tool no server offers counts), prime []
+#      clears it, a SIGHUP reload keeps it, a session/new in the middle of a turn does not
+#      release that turn's held-back tool, and the list alone gates nothing.
 #
 # EVERY check asserts the tool's OUTCOME, not just the number of permission requests. Counting
 # requests alone cannot tell a standing ALLOW from a standing DENY: both are "no round-trip",
@@ -47,7 +52,7 @@ import sys
 import tempfile
 import time
 import threading
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 sys.path.insert(0, "tools")
 from acp_smoke import Agent
@@ -108,6 +113,10 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         self.rfile.read(int(self.headers["Content-Length"]))
         payload = script.pop(0) if script else text_response()
+        # (seconds, payload): answer late, so the test can act between two passes of one turn.
+        if isinstance(payload, tuple):
+            time.sleep(payload[0])
+            payload = payload[1]
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
         self.end_headers()
@@ -231,7 +240,8 @@ def main():
     with open(cfg_path, "w") as f:
         json.dump(cfg, f)
 
-    server = HTTPServer(("127.0.0.1", PORT), Handler)
+    # Threading, so a late answer (see do_POST) does not hold up the health check of a session/new.
+    server = ThreadingHTTPServer(("127.0.0.1", PORT), Handler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
 
     fails = 0
@@ -433,6 +443,127 @@ def main():
     check("an identical repeat call runs again rather than reusing the first result",
           len(outputs) == 2 and len(shorted) == 0,
           f"completed={len(outputs)} shortCircuited={len(shorted)}")
+
+    # 9. gatedOnlyAfterOutsideContent / outsideContentTools: a gated tool that runs without
+    # asking until a result of an outside-content tool is in the conversation. A second agent,
+    # with get_current_time standing in for a web fetch (gated, and its results count as
+    # outside content) and convert_time for a tool that could send data out.
+    agent.close()
+    later_cfg = dict(cfg["servers"][0])
+    later_cfg["gatedOnlyAfterOutsideContent"] = ["convert_time"]
+    later_cfg["outsideContentTools"] = ["get_current_time"]
+    later_path = os.path.join(os.path.dirname(cfg_path), "mcp-config-later.json")
+    with open(later_path, "w") as f:
+        json.dump({"servers": [later_cfg]}, f)
+    agent = PermAgent([agent_bin, "acp", "--backend", "openai",
+                       "--base-url", f"http://127.0.0.1:{PORT}/v1",
+                       "--mcp-config", later_path])
+    rid = agent.send("initialize", {"protocolVersion": 1})
+    agent.await_response(rid)
+    sid = new_session()
+
+    seen, upd = prompt("convert?", "convert_time", CONVERT_ARGS, "reject")
+    check("held-back tool runs without asking before any outside content",
+          len(seen) == 0 and ran(upd), f"requests={len(seen)}")
+    seen, upd = prompt("time?", "get_current_time", TIME_ARGS, "allow")
+    check("an outside-content tool that is gated still asks, and runs",
+          len(seen) == 1 and ran(upd), f"requests={len(seen)}")
+    seen, upd = prompt("convert?", "convert_time", CONVERT_ARGS, "reject")
+    title = ((seen[0]["params"].get("toolCall") or {}).get("title") or "") if seen else ""
+    check("after outside content the held-back tool asks, and reject denies it",
+          len(seen) == 1 and denied(upd), f"requests={len(seen)}")
+    check("... and its prompt says why", "outside this Mac" in title, f"title={title!r}")
+
+    r = agent.send("session/prime", {"sessionId": sid, "messages": []})
+    agent.await_response(r)
+    seen, upd = prompt("convert?", "convert_time", CONVERT_ARGS, "reject")
+    check("session/prime [] starts without outside content",
+          len(seen) == 0 and ran(upd), f"requests={len(seen)}")
+
+    def primed_with(tool):
+        return [{"role": "user", "content": "earlier"},
+                {"role": "assistant", "content": "",
+                 "toolCalls": [{"id": "c1", "name": tool, "arguments": {}}]},
+                {"role": "tool", "toolCallId": "c1", "content": "result"},
+                {"role": "assistant", "content": "ok"}]
+
+    r = agent.send("session/prime", {"sessionId": sid,
+                                     "messages": primed_with("get_current_time")})
+    agent.await_response(r)
+    seen, upd = prompt("convert?", "convert_time", CONVERT_ARGS, "reject")
+    check("a primed history with an outside-content result holds the tool back",
+          len(seen) == 1 and denied(upd), f"requests={len(seen)}")
+    r = agent.send("session/prime", {"sessionId": sid, "messages": primed_with("convert_time")})
+    agent.await_response(r)
+    seen, upd = prompt("convert?", "convert_time", CONVERT_ARGS, "reject")
+    check("a primed history with only other results does not",
+          len(seen) == 0 and ran(upd), f"requests={len(seen)}")
+    r = agent.send("session/prime", {"sessionId": sid, "messages": primed_with("no_such_tool")})
+    agent.await_response(r)
+    seen, upd = prompt("convert?", "convert_time", CONVERT_ARGS, "reject")
+    check("a primed result of a tool no server offers counts as outside content",
+          len(seen) == 1 and denied(upd), f"requests={len(seen)}")
+
+    # A server reload keeps it: the content is still in the conversation. The reload adds a
+    # second server, so the tools offered change - the reload that also drops "always" answers.
+    r = agent.send("session/prime", {"sessionId": sid, "messages": []})
+    agent.await_response(r)
+    seen, upd = prompt("time?", "get_current_time", TIME_ARGS, "allow")
+    with open(later_path, "w") as f:
+        json.dump({"servers": [later_cfg, dict(later_cfg, name="time2")]}, f)
+    agent.p.send_signal(1)  # SIGHUP
+    time.sleep(1.0)
+    seen, upd = prompt("convert?", "convert_time", CONVERT_ARGS, "reject")
+    check("a SIGHUP reload keeps outside content in the conversation",
+          len(seen) == 1 and denied(upd), f"requests={len(seen)}")
+
+    # A session/new that lands in the middle of a turn swaps the session, but the turn runs on
+    # with the outside content already in its context. Its next held-back call must still ask.
+    # The second pass is answered late, so the session/new sent when the first tool finishes
+    # completes between the two calls.
+    r = agent.send("session/prime", {"sessionId": sid, "messages": []})
+    agent.await_response(r)
+    script.clear()
+    script.append(tool_call_response("get_current_time", TIME_ARGS))
+    script.append((2.0, tool_call_response("convert_time", CONVERT_ARGS)))
+    script.append(text_response())
+    convert_requests = []
+    mid_updates = []
+
+    def on_mid(msg):
+        if msg.get("method") == "session/request_permission":
+            if "convert_time" in json.dumps(msg["params"].get("toolCall") or {}):
+                convert_requests.append(msg)
+                opt = "reject"
+            else:
+                opt = "allow"
+            agent.reply(msg["id"], {"outcome": {"outcome": "selected", "optionId": opt}})
+        elif msg.get("method") == "session/update":
+            u = (msg.get("params") or {}).get("update") or {}
+            if u.get("sessionUpdate") == "tool_call_update" \
+                    and u.get("status") in ("completed", "failed"):
+                mid_updates.append(u)
+                if len(mid_updates) == 1:
+                    agent.send("session/new", {"cwd": "/tmp"})  # response is ignored
+
+    r = agent.send("session/prompt",
+                   {"sessionId": sid, "prompt": [{"type": "text", "text": "time, then convert"}]})
+    agent.await_response(r, on_update=on_mid, timeout=90)
+    check("a session/new during a turn does not release that turn's held-back tool",
+          len(convert_requests) == 1 and len(mid_updates) == 2 and denied(mid_updates[-1]),
+          f"requests={len(convert_requests)} updates={len(mid_updates)}")
+    time.sleep(1.0)  # let the ignored session/new response drain before the next check
+
+    # A tool listed only in gatedOnlyAfterOutsideContent, not in gatedTools, never asks: the
+    # list can only take a prompt away.
+    with open(later_path, "w") as f:
+        json.dump({"servers": [dict(later_cfg, gatedTools=["get_current_time"],
+                                    gatedOnlyAfterOutsideContent=["convert_time"])]}, f)
+    agent.p.send_signal(1)
+    time.sleep(1.0)
+    seen, upd = prompt("convert?", "convert_time", CONVERT_ARGS, "reject")
+    check("gatedOnlyAfterOutsideContent alone gates nothing",
+          len(seen) == 0 and ran(upd), f"requests={len(seen)}")
 
     agent.close()
     server.shutdown()

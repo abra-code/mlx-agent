@@ -461,6 +461,16 @@ final class ConsoleAgentDelegate: AgentDelegate, @unchecked Sendable {
         err("[permission] \(title) -> auto-\(autoPermission)\n")
         return autoPermission
     }
+    // One run is one conversation, so a flag is all the state it needs. Only the agent's loop
+    // reads and writes it, one call at a time per tool batch; the lock is for the batch's
+    // concurrent calls.
+    private let outsideContentLock = NSLock()
+    private var outsideContentSeen = false
+    func agentHoldsOutsideContent() -> Bool { outsideContentLock.withLock { outsideContentSeen } }
+    func agentReceivedOutsideContent(toolName: String) {
+        outsideContentLock.withLock { outsideContentSeen = true }
+        err("[outside content] from \(toolName)\n")
+    }
     func agentTurnUsage(totalTokens: Int, tokensPerSecond: Double) {
         if tokensPerSecond > 0 {
             err(String(format: "[usage] %d tokens, %.1f tok/s\n", totalTokens, tokensPerSecond))
@@ -576,6 +586,8 @@ func runToolsDump(mcpConfigPath: String) async -> Int {
                     "exposedName": exposed,
                     "description": tool.description ?? "",
                     "gated": config.gatedTools.contains(tool.name),
+                    "gatedOnlyAfterOutsideContent": config.gatedOnlyAfterOutsideContent.contains(tool.name),
+                    "bringsOutsideContent": config.bringsOutsideContent(tool.name),
                 ]
                 // MCP.Value is Codable; round-trip the JSON-Schema into a plain JSON tree.
                 if let data = try? JSONEncoder().encode(tool.inputSchema),
@@ -733,7 +745,9 @@ func usage() {
           --spool <dir>            spool directory for map mode (job.json in, status/result out)
           --mcp-config <json>      stdio-direct MCP server config (enables tools)
                                    in acp mode, SIGHUP reads it again and restarts the
-                                   servers that changed, keeping the session
+                                   servers that changed, keeping the session;
+                                   gatedOnlyAfterOutsideContent holds a gated tool back
+                                   only once outsideContentTools results are in the session
           --mode chat|agent        initial ACP mode (default: agent if --mcp-config, else chat)
           --auto-permission <x>    oneshot gate answer: allow | deny (default: deny)
           --extra-eos-token <t>    extra generation stop token, unioned into the model's stop set

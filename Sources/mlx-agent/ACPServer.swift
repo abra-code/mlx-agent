@@ -224,6 +224,23 @@ final class ACPServer: @unchecked Sendable, AgentDelegate {
     private var alwaysAllowed: Set<String> = []
     private var alwaysRejected: Set<String> = []
 
+    /// The conversation holds outside content (see MCPClients, `outsideContentTools`), so the
+    /// `gatedOnlyAfterOutsideContent` tools ask. Conversation state: cleared on session/new,
+    /// recomputed from the history on session/prime. Unlike the grants above it is NOT cleared
+    /// by resetSessionPermissionsLocked, which a server reload also calls: the content is still
+    /// in the conversation after a reload, and a reload that cleared it would let a toggled
+    /// setting release the tools it holds back. Kept across an idle unload and a model switch.
+    private var outsideContentSeen = false
+
+    /// session/new: a new conversation holds no outside content - unless a turn is still running.
+    /// session/new does not wait for one, and that turn keeps what it read in its context, so
+    /// clearing then would let its next held-back call run without asking. The flag stays set
+    /// instead, and the new session asks until a session/prime decides afresh. MUST be called
+    /// with `lock` held.
+    private func clearOutsideContentForNewSessionLocked() {
+        if promptTask == nil && !promptStarting { outsideContentSeen = false }
+    }
+
     /// Drop every standing permission and invalidate any parked request. MUST be called with
     /// `lock` held, inside the same critical section that publishes the session swap, so no
     /// in-flight dispatch can read a grant belonging to the session that just ended.
@@ -238,6 +255,37 @@ final class ACPServer: @unchecked Sendable, AgentDelegate {
         alwaysAllowed.removeAll()
         alwaysRejected.removeAll()
         sessionEpoch &+= 1
+    }
+
+    /// Whether a history about to be primed holds outside content: a tool result answering a
+    /// call to a tool whose results bring it. Read from the wire messages, before any
+    /// summarizing, so a condensed history counts what it was condensed from - a summary can
+    /// carry planted text as well as the original could.
+    ///
+    /// A call to a tool the servers no longer offer counts too: what it returned is unknown, and
+    /// the cost of counting it is a prompt, where the cost of not counting it could be a file
+    /// sent out unseen.
+    private func primedHistoryHoldsOutsideContent(_ raw: [[String: Any]]) -> Bool {
+        let registry = lock.withLock { self.registry }
+        var callNames: [String: String] = [:]  // tool call id -> exposed tool name
+        for entry in raw {
+            switch entry["role"] as? String {
+            case "assistant":
+                for call in (entry["toolCalls"] as? [[String: Any]]) ?? [] {
+                    if let callID = call["id"] as? String, let name = call["name"] as? String {
+                        callNames[callID] = name
+                    }
+                }
+            case "tool":
+                guard let callID = entry["toolCallId"] as? String, let name = callNames[callID]
+                else { continue }
+                guard let route = registry?.route(name) else { return true }
+                if route.bringsOutsideContent { return true }
+            default:
+                continue
+            }
+        }
+        return false
     }
 
     init(
@@ -515,6 +563,7 @@ final class ACPServer: @unchecked Sendable, AgentDelegate {
             self.sessionID = sid
             // A new conversation is a new consent context: standing permissions do not survive it.
             resetSessionPermissionsLocked()
+            clearOutsideContentForNewSessionLocked()
             return mode
         }
         let toolCount = agent.hasTools ? (registry?.toolSpecs.count ?? 0) : 0
@@ -553,6 +602,7 @@ final class ACPServer: @unchecked Sendable, AgentDelegate {
             self.sessionID = sid
             // A new conversation is a new consent context: standing permissions do not survive it.
             resetSessionPermissionsLocked()
+            clearOutsideContentForNewSessionLocked()
             return mode
         }
         let toolCount = agent.hasTools ? (registry?.toolSpecs.count ?? 0) : 0
@@ -580,6 +630,7 @@ final class ACPServer: @unchecked Sendable, AgentDelegate {
                 self.mlxTranscript = []   // fresh conversation: nothing to replay on a later reload
                 // See handleNewSessionOpenAI: standing permissions are per session, not per process.
                 resetSessionPermissionsLocked()
+                clearOutsideContentForNewSessionLocked()
                 return mode
             }
             rearmIdleTimerIfIdle()
@@ -1060,7 +1111,8 @@ final class ACPServer: @unchecked Sendable, AgentDelegate {
             let history = Self.primeHistory(from: rawMessages) { [weak self] in self?.log($0) }
             finishPrime(
                 id: id, container: container, history: history, suppliedCount: supplied,
-                wireBytes: wireBytes, extra: [:])
+                wireBytes: wireBytes, extra: [:],
+                holdsOutsideContent: primedHistoryHoldsOutsideContent(rawMessages))
             return
         }
 
@@ -1099,6 +1151,7 @@ final class ACPServer: @unchecked Sendable, AgentDelegate {
         let boxed = PrimeHistoryBox(
             Self.primeHistory(from: rawMessages) { [weak self] in self?.log($0) })
         let accepted = boxed.messages.count
+        let holdsOutsideContent = primedHistoryHoldsOutsideContent(rawMessages)
         // Stored so session/cancel can reach it. Without that the slot is held for up to
         // maxSlices * the per-slice timeout - minutes - during which every prompt, mode switch
         // and prime is refused, and the cancellation support the planner and generator already
@@ -1120,7 +1173,8 @@ final class ACPServer: @unchecked Sendable, AgentDelegate {
                 history: boxed.messages, overrides: overrides)
             self.finishPrime(
                 id: id, container: container, history: outcome.history, suppliedCount: accepted,
-                wireBytes: wireBytes, extra: outcome.extra, expectedEpoch: epoch)
+                wireBytes: wireBytes, extra: outcome.extra,
+                holdsOutsideContent: holdsOutsideContent, expectedEpoch: epoch)
         }
         // Publish ONLY if the condensation is still running, for the reason spelled out on
         // `promptTask` above: this class is not an actor, so the Task can finish - defer included -
@@ -1166,7 +1220,8 @@ final class ACPServer: @unchecked Sendable, AgentDelegate {
     ///   into a different one would restore a conversation the client already replaced.
     private func finishPrime(
         id: Int?, container: ModelContainer?, history: [Chat.Message], suppliedCount: Int,
-        wireBytes: Int, extra: [String: Any], expectedEpoch: Int? = nil
+        wireBytes: Int, extra: [String: Any], holdsOutsideContent: Bool,
+        expectedEpoch: Int? = nil
     ) {
         // Rebuild the stack around the restored history. The openai backend needs nothing but
         // the history itself; the MLX one additionally needs its loaded weights - and if those
@@ -1225,6 +1280,7 @@ final class ACPServer: @unchecked Sendable, AgentDelegate {
             // busy check on purpose: a prime that bails leaves the running turn's stack alone,
             // and must leave its grants alone too.
             resetSessionPermissionsLocked()
+            outsideContentSeen = holdsOutsideContent
             return false
         }
         if busy {
@@ -2121,6 +2177,19 @@ final class ACPServer: @unchecked Sendable, AgentDelegate {
                     ],
                     "rawOutput": output,
                 ]))
+    }
+
+    func agentHoldsOutsideContent() -> Bool {
+        lock.withLock { outsideContentSeen }
+    }
+
+    func agentReceivedOutsideContent(toolName: String) {
+        let first = lock.withLock { () -> Bool in
+            let was = outsideContentSeen
+            outsideContentSeen = true
+            return !was
+        }
+        if first { log("outside content: \(toolName) brought some into the conversation") }
     }
 
     func agentTurnUsage(totalTokens: Int, tokensPerSecond: Double) {

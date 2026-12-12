@@ -69,6 +69,13 @@ protocol AgentDelegate: AnyObject, Sendable {
     func agentRequestPermission(toolCallId: String, toolName: String, title: String) async
         -> PermissionOutcome
     func agentTurnUsage(totalTokens: Int, tokensPerSecond: Double)
+    /// Whether the conversation holds outside content: a result of a tool the config lists in
+    /// `outsideContentTools`. It decides whether a `gatedOnlyAfterOutsideContent` tool asks.
+    /// Kept by the delegate, not the loop, because it belongs to the conversation, which outlives
+    /// one Agent (a reload after an idle unload builds a new one around the same history).
+    func agentHoldsOutsideContent() -> Bool
+    /// A tool whose result brings outside content ran, and its result goes to the model.
+    func agentReceivedOutsideContent(toolName: String)
 }
 
 // MARK: - Backends that dispatch tools themselves
@@ -437,11 +444,19 @@ final class Agent: @unchecked Sendable {
             id: toolCallID, title: name, kind: toolKind(route.toolName), rawInput: rawInput)
 
         // Permission gate: only mutating (gated) tools require approval, and only before
-        // the call is dispatched - there is no path to the server that skips this.
-        if route.gated {
+        // the call is dispatched - there is no path to the server that skips this. A tool gated
+        // only after outside content asks once the conversation holds some; with no delegate to
+        // say, it is taken to hold some, so it asks.
+        let holdsOutsideContent = delegate?.agentHoldsOutsideContent() ?? true
+        if route.asks(outsideContentSeen: holdsOutsideContent) {
+            // Say why a tool that ran freely so far now asks: the user turned prompts off, and
+            // a prompt with no reason would look like the setting failed.
+            let title = route.gatedOnlyAfterOutsideContent
+                ? "Allow \(name)? This conversation now holds content from outside this Mac."
+                : "Allow \(name)?"
             let decision =
                 await delegate?.agentRequestPermission(
-                    toolCallId: toolCallID, toolName: name, title: "Allow \(name)?") ?? .deny
+                    toolCallId: toolCallID, toolName: name, title: title) ?? .deny
             switch decision {
             case .cancel:
                 delegate?.agentToolCallFinished(
@@ -475,6 +490,11 @@ final class Agent: @unchecked Sendable {
         } catch {
             output = "{\"error\": \"tool call failed: \(error.localizedDescription)\"}"
             status = "failed"
+        }
+        // Recorded whatever the status: an error from a fetch can quote the page that caused it.
+        // Before the result is handed on, so no later call can be decided without it.
+        if route.bringsOutsideContent {
+            delegate?.agentReceivedOutsideContent(toolName: name)
         }
 
         delegate?.agentToolCallFinished(id: toolCallID, status: status, output: output)
