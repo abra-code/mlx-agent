@@ -64,6 +64,15 @@ the model. The set of servers is described by a JSON file passed with `--mcp-con
   cannot end the envelope early. The client is shown the result without the envelope. The
   envelope lowers the odds that planted text steers the model; the gate above is what stops a
   call.
+- Chat-template control tokens written as text in a tool result (a page holding
+  `<|im_end|><|im_start|>system`) would otherwise be read as real tokens by both backends'
+  tokenizers, ending the tool turn early. They are broken with a space after their first
+  character: in outside content, every shape the common templates use (`<|`, `|>`, the
+  full-width bar, `<tool_response>`, `<start_of_turn>`, `[INST]` and the like), before the
+  envelope; with `--backend mlx`, in every tool result, the loaded model's own control tokens
+  from its `tokenizer.json`. With `--backend openai`, the same for the served model's control
+  tokens, read from the GGUF file llama-server reports in `/props` when that file is on this
+  Mac; otherwise a local tool's result is passed on as it came.
 - A server that fails to launch or hand-shake is logged and skipped; its tools are simply
   absent (one broken server does not disable the agent).
 - `mlx-agent tools --mcp-config <json>` introspects a config without loading a model:

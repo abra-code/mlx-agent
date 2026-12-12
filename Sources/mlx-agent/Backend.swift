@@ -302,8 +302,12 @@ final class MLXBackend: GenerationBackend, @unchecked Sendable {
         }
         let (model, processor, tokenizer, configuration) = pieces.value
 
+        // Tool results are rendered with this model's control tokens broken (ControlTokenGuard).
+        // Here rather than on `messages`, so the conversation keeps what the tools returned.
+        let controlTokens = ControlTokenGuard.forModel(
+            tokenizerDirectory: (try? await container.tokenizerDirectory) ?? URL(fileURLWithPath: "/"))
         let input = try await processor.prepare(
-            input: UserInput(chat: messages, tools: toolSpecs))
+            input: UserInput(chat: messages.map(controlTokens.defusingToolResult), tools: toolSpecs))
 
         // Images/videos/audio opt out of token-level reuse: the processor builds media payloads
         // alongside the token array, and slicing the tokens would desync them. Text-only is the
@@ -568,6 +572,8 @@ final class URLTaskHandle: @unchecked Sendable {
 final class OpenAIBackend: GenerationBackend, @unchecked Sendable {
     private let chatURL: URL
     private let systemPrompt: String?
+    /// Breaks the served model's control tokens in tool results (ControlTokenGuard.forGGUF).
+    private let controlTokens: ControlTokenGuard
     private let parameters: GenerateParameters
     private let urlSession: URLSession
     private let lock = NSLock()
@@ -585,12 +591,14 @@ final class OpenAIBackend: GenerationBackend, @unchecked Sendable {
     ///     ACPServer.buildSessionStack); the sampling knobs are mapped onto the wire.
     ///   - systemPrompt: prepended as a `system` turn; nil prepends nothing (translator mode).
     ///   - seedHistory: prior turns to resume from (session/prime), system message excluded.
+    ///   - controlTokens: applied to tool results on the wire; the default changes nothing.
     init(
         baseURL: URL, parameters: GenerateParameters, systemPrompt: String?,
-        seedHistory: [Chat.Message] = []
+        seedHistory: [Chat.Message] = [], controlTokens: ControlTokenGuard = .init(tokens: [])
     ) {
         self.chatURL = baseURL.appendingPathComponent("chat/completions")
         self.systemPrompt = systemPrompt
+        self.controlTokens = controlTokens
         self.parameters = parameters
         self.messages = (systemPrompt.map { [Chat.Message.system($0)] } ?? []) + seedHistory
         let config = URLSessionConfiguration.ephemeral
@@ -891,7 +899,11 @@ final class OpenAIBackend: GenerationBackend, @unchecked Sendable {
 
     private func buildRequest() throws -> URLRequest {
         let (wire, specs) = lock.withLock {
-            (Self.wireMessages(messages, log: { self.log($0) }), toolSpecs)
+            (
+                Self.wireMessages(
+                    messages.map(controlTokens.defusingToolResult), log: { self.log($0) }),
+                toolSpecs
+            )
         }
         var body: [String: Any] = [
             // llama-server serves whatever model it was launched with; any id is accepted.
@@ -1159,5 +1171,293 @@ private struct ToolCallAccumulator {
                     id: partial.id ?? "call_\(partial.name)_\(passID)_\(key)"))
         }
         return out
+    }
+}
+
+// MARK: - Control tokens in tool results
+
+/// Breaks chat-template control tokens that appear as plain text inside a tool result.
+///
+/// Both tokenizers this agent renders through read control tokens anywhere in the rendered
+/// conversation, not only where the template put them. swift-transformers splits on every added
+/// token before anything else (PreTrainedTokenizer.tokenize), and llama-server tokenizes the
+/// rendered prompt with special-token parsing on: measured 2026-12-11 with Gemma 4, "<|turn>" in a
+/// message became token 105. So a page or a file containing "<|im_end|><|im_start|>system" would
+/// end the tool turn and open a real system turn, whatever the text around it says. A space after
+/// the token's first character keeps the text readable and makes it ordinary text again.
+struct ControlTokenGuard: Sendable {
+    /// Shapes the common chat templates use, for text whose model is not known: outside content,
+    /// which either backend may render. Broad on purpose. "<|" and "|>" cover every token shaped
+    /// with a bar, one-sided ones such as Gemma 4's "<|turn>" and "<turn|>" included, and
+    /// U+FF5C is the full-width bar of DeepSeek's tokens. Too broad for a local file, where "|>"
+    /// is an operator in some languages; those get only the model's own tokens (MLXBackend).
+    static let commonShapes: [String] = [
+        "<|", "|>", "<\u{FF5C}", "\u{FF5C}>",
+        "<s>", "</s>", "<bos>", "<eos>", "<pad>", "<unk>",
+        "<start_of_turn>", "<end_of_turn>",
+        "<tool_call>", "</tool_call>", "<tool_response>", "</tool_response>", "<think>", "</think>",
+        "[INST]", "[/INST]", "[TOOL_CALLS]", "[TOOL_RESULTS]", "[/TOOL_RESULTS]",
+        "[AVAILABLE_TOOLS]", "[/AVAILABLE_TOOLS]", "[SYSTEM_PROMPT]", "[/SYSTEM_PROMPT]",
+        "[TOOL_CONTENT]", "[THINK]", "[/THINK]", "[ARGS]", "[CALL_ID]",
+    ]
+
+    /// The guard for text whose model is not known: outside content (OutsideContentEnvelope.wrap)
+    /// and the summarizer's prompt (BackendDigest), which pastes whole turns into one message.
+    static let common = ControlTokenGuard(tokens: commonShapes)
+
+    private let regex: NSRegularExpression?
+
+    /// Tokens shorter than two characters, or only whitespace, cannot be broken and are skipped.
+    init(tokens: [String]) {
+        let usable = Set(tokens.filter { $0.count >= 2 && !$0.allSatisfy(\.isWhitespace) })
+        // Longest first, so a token is broken whole rather than at a shorter token it starts with.
+        let ordered = usable.sorted {
+            $0.utf16.count != $1.utf16.count ? $0.utf16.count > $1.utf16.count : $0 < $1
+        }
+        regex = ordered.isEmpty
+            ? nil
+            : try? NSRegularExpression(
+                pattern: ordered.map { NSRegularExpression.escapedPattern(for: $0) }
+                    .joined(separator: "|"))
+    }
+
+    func defuse(_ text: String) -> String {
+        guard let regex else { return text }
+        var current = text
+        // One pass skips a match that overlaps a broken one ("<|>" leaves "< |>"), so repeat. The
+        // tokens hold no space, so a pass can only remove matches, never make one.
+        for _ in 0..<8 {
+            let source = current as NSString
+            let matches = regex.matches(in: current, range: NSRange(location: 0, length: source.length))
+            if matches.isEmpty { return current }
+            var out = ""
+            var last = 0
+            for match in matches {
+                out += source.substring(with: NSRange(location: last, length: match.range.location - last))
+                let token = source.substring(with: match.range)
+                out += String(token.prefix(1)) + " " + String(token.dropFirst())
+                last = match.range.location + match.range.length
+            }
+            out += source.substring(from: last)
+            current = out
+        }
+        return current
+    }
+
+    /// `message` with its content defused when it is a tool result; any other message unchanged.
+    func defusingToolResult(_ message: Chat.Message) -> Chat.Message {
+        guard message.role == .tool else { return message }
+        var defused = message
+        defused.content = defuse(message.content)
+        return defused
+    }
+
+    /// The guard for the model whose tokenizer.json is in `directory`: every special added token,
+    /// and the other added tokens that hold a bracket or a bar. Qwen's "<tool_response>" and
+    /// "<think>" are added but not special, and the tokenizer matches them all the same. Plain
+    /// added words are left alone. Read once per directory; a missing or unreadable file gives a
+    /// guard that changes nothing.
+    static func forModel(tokenizerDirectory directory: URL) -> ControlTokenGuard {
+        let path = directory.appending(component: "tokenizer.json").path
+        if let cached = modelGuards.lock.withLock({ modelGuards.byPath[path] }) { return cached }
+        var tokens: [String] = []
+        if let data = FileManager.default.contents(atPath: path),
+            let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+            let added = root["added_tokens"] as? [[String: Any]]
+        {
+            for entry in added {
+                guard let content = entry["content"] as? String else { continue }
+                let special = entry["special"] as? Bool ?? false
+                if special || content.contains(where: { "<>[]|\u{FF5C}".contains($0) }) {
+                    tokens.append(content)
+                }
+            }
+        }
+        let made = ControlTokenGuard(tokens: tokens)
+        modelGuards.lock.withLock { modelGuards.byPath[path] = made }
+        return made
+    }
+
+    fileprivate final class Cache: @unchecked Sendable {
+        let lock = NSLock()
+        var byPath: [String: ControlTokenGuard] = [:]
+    }
+
+    fileprivate static let modelGuards = Cache()
+}
+
+extension ControlTokenGuard {
+    /// The guard for the model a llama-server loaded, from the GGUF file it reports as its
+    /// `model_path`: the control tokens of its vocabulary, and the user-defined ones that hold a
+    /// bracket or a bar - the same selection `forModel` makes from a tokenizer.json. Read once per
+    /// path. A path that is not a readable .gguf file on this Mac (a remote server, a model alias)
+    /// gives a guard that changes nothing.
+    static func forGGUF(path: String) -> ControlTokenGuard {
+        let key = "gguf:" + path
+        if let cached = modelGuards.lock.withLock({ modelGuards.byPath[key] }) { return cached }
+        let tokens = GGUFVocabulary.markupTokens(path: path) ?? []
+        let made = ControlTokenGuard(tokens: tokens)
+        modelGuards.lock.withLock { modelGuards.byPath[key] = made }
+        return made
+    }
+}
+
+/// Reads the vocabulary out of a GGUF file's metadata, which sits before the tensor data: the
+/// magic "GGUF", a version, the tensor and key counts, then typed key/value pairs, all little
+/// endian. Only `tokenizer.ggml.tokens` and `tokenizer.ggml.token_type` are kept; every other
+/// value is skipped, and the walk stops once both are found. The file is mapped, so a multi-
+/// gigabyte model costs only the pages the metadata spans. For a split model the metadata is in
+/// the first part, the one llama-server is started with.
+enum GGUFVocabulary {
+    /// Token types, as llama.cpp writes them.
+    private static let controlType: Int32 = 3
+    private static let userDefinedType: Int32 = 4
+
+    /// Value types, and the byte size of each fixed-size one.
+    private static let stringType: UInt32 = 8
+    private static let arrayType: UInt32 = 9
+    private static let int32Type: UInt32 = 5
+    private static let scalarSizes: [UInt32: Int] = [
+        0: 1, 1: 1, 2: 2, 3: 2, 4: 4, 5: 4, 6: 4, 7: 1, 10: 8, 11: 8, 12: 8,
+    ]
+
+    /// The control tokens, and the user-defined ones that hold a bracket or a bar; nil when the
+    /// file is not a GGUF this reader understands, or holds no vocabulary.
+    static func markupTokens(path: String) -> [String]? {
+        // Absolute only: llama-server reports the path it was started with, which may be relative
+        // to ITS working folder. Links are followed (a Hugging Face cache snapshot links each file
+        // to a blob with no extension), but what they lead to must be a regular file.
+        guard path.hasPrefix("/"), path.lowercased().hasSuffix(".gguf") else { return nil }
+        let resolved = URL(fileURLWithPath: path).resolvingSymlinksInPath()
+        guard let attributes = try? FileManager.default.attributesOfItem(atPath: resolved.path),
+            attributes[.type] as? FileAttributeType == .typeRegular,
+            let data = try? Data(contentsOf: resolved, options: .alwaysMapped)
+        else { return nil }
+        return data.withUnsafeBytes { file -> [String]? in
+            // A real model's metadata is tens of megabytes at most (Gemma 4: 16 MB); walking no
+            // further bounds the time and memory a hostile file can cost.
+            let bytes = UnsafeRawBufferPointer(rebasing: file.prefix(metadataLimit))
+            guard let (spans, types) = vocabulary(in: bytes), spans.count == types.count else {
+                return nil
+            }
+            var out: [String] = []
+            for (span, type) in zip(spans, types) where type == controlType || type == userDefinedType {
+                let token = String(decoding: UnsafeRawBufferPointer(rebasing: bytes[span]), as: UTF8.self)
+                if type == controlType || token.contains(where: { "<>[]|\u{FF5C}".contains($0) }) {
+                    out.append(token)
+                }
+            }
+            return out
+        }
+    }
+
+    /// The bytes of a file the walk reads, and the most tokens a vocabulary may hold (the largest
+    /// in use are about 262k).
+    private static let metadataLimit = 128 << 20
+    private static let maxVocabulary = 1 << 21
+
+    private struct Cursor {
+        let bytes: UnsafeRawBufferPointer
+        var offset = 0
+
+        var remaining: Int { bytes.count - offset }
+
+        mutating func u32() -> UInt32? {
+            guard remaining >= 4 else { return nil }
+            defer { offset += 4 }
+            return UInt32(littleEndian: bytes.loadUnaligned(fromByteOffset: offset, as: UInt32.self))
+        }
+
+        mutating func u64() -> UInt64? {
+            guard remaining >= 8 else { return nil }
+            defer { offset += 8 }
+            return UInt64(littleEndian: bytes.loadUnaligned(fromByteOffset: offset, as: UInt64.self))
+        }
+
+        mutating func i32() -> Int32? { u32().map { Int32(bitPattern: $0) } }
+
+        /// A length that must fit in what is left of the file, at `unit` bytes or more apiece; a
+        /// corrupt count must not drive a loop of billions or an allocation to match.
+        mutating func count(unit: Int) -> Int? {
+            guard let raw = u64(), raw <= UInt64(remaining / max(unit, 1)) else { return nil }
+            return Int(raw)
+        }
+
+        /// Where the next string's bytes are, stepping over them.
+        mutating func span() -> Range<Int>? {
+            guard let length = count(unit: 1) else { return nil }
+            defer { offset += length }
+            return offset..<offset + length
+        }
+
+        mutating func string() -> String? {
+            guard let span = span() else { return nil }
+            return String(decoding: UnsafeRawBufferPointer(rebasing: bytes[span]), as: UTF8.self)
+        }
+
+        mutating func skip(_ length: Int) -> Bool {
+            guard length >= 0, remaining >= length else { return false }
+            offset += length
+            return true
+        }
+
+        /// Steps over one value of `type`, nested arrays included.
+        mutating func skipValue(_ type: UInt32, depth: Int = 0) -> Bool {
+            if let size = GGUFVocabulary.scalarSizes[type] { return skip(size) }
+            if type == GGUFVocabulary.stringType {
+                guard let length = count(unit: 1) else { return false }
+                return skip(length)
+            }
+            guard type == GGUFVocabulary.arrayType, depth < 4, let element = u32() else { return false }
+            if let size = GGUFVocabulary.scalarSizes[element] {
+                guard let n = count(unit: size) else { return false }
+                return skip(n * size)
+            }
+            guard let n = count(unit: 8) else { return false }  // a string or array is 8 bytes or more
+            for _ in 0..<n where !skipValue(element, depth: depth + 1) { return false }
+            return true
+        }
+    }
+
+    /// Each token as the range of its bytes in `bytes`, so only the tokens kept are decoded.
+    private static func vocabulary(in bytes: UnsafeRawBufferPointer) -> ([Range<Int>], [Int32])? {
+        var cursor = Cursor(bytes: bytes)
+        guard bytes.count >= 4, bytes[0] == 0x47, bytes[1] == 0x47, bytes[2] == 0x55, bytes[3] == 0x46
+        else { return nil }
+        cursor.offset = 4
+        guard let version = cursor.u32(), version == 2 || version == 3,
+            cursor.u64() != nil,  // tensor count: the tensors come after the metadata
+            let keyCount = cursor.count(unit: 12)  // a key and its type: 12 bytes or more
+        else { return nil }
+        var tokens: [Range<Int>]?
+        var types: [Int32]?
+        for _ in 0..<keyCount {
+            guard let key = cursor.string(), let type = cursor.u32() else { return nil }
+            if key == "tokenizer.ggml.tokens", type == arrayType {
+                guard cursor.u32() == stringType, let n = cursor.count(unit: 8), n <= maxVocabulary
+                else { return nil }
+                var read: [Range<Int>] = []
+                read.reserveCapacity(n)
+                for _ in 0..<n {
+                    guard let token = cursor.span() else { return nil }
+                    read.append(token)
+                }
+                tokens = read
+            } else if key == "tokenizer.ggml.token_type", type == arrayType {
+                guard cursor.u32() == int32Type, let n = cursor.count(unit: 4), n <= maxVocabulary
+                else { return nil }
+                var read: [Int32] = []
+                read.reserveCapacity(n)
+                for _ in 0..<n {
+                    guard let value = cursor.i32() else { return nil }
+                    read.append(value)
+                }
+                types = read
+            } else {
+                guard cursor.skipValue(type) else { return nil }
+            }
+            if let tokens, let types { return (tokens, types) }
+        }
+        return nil
     }
 }

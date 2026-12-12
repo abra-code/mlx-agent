@@ -149,6 +149,10 @@ struct BackendDigestGenerator: DigestModel {
     ///   avoid), false for the repair pass.
     private func answer(to prompt: String, fresh: Bool) async throws -> String {
         if fresh { await backend.clear() }
+        // The transcript slice pastes whole turns, tool results and all, into ONE user message,
+        // where no backend breaks control tokens; a file holding "<|im_end|>" would otherwise
+        // end the summarizer's turn. The prompt is only read, never copied, so the broad list fits.
+        let prompt = ControlTokenGuard.common.defuse(prompt)
         let backend = self.backend
         let answerCap = Self.replyByteCap(policy)
         // Whichever runs out first: this pass's own bound, or the whole condensation's.

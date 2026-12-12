@@ -701,9 +701,13 @@ final class ACPServer: @unchecked Sendable, AgentDelegate {
         baseURL: URL, history: [Chat.Message]
     ) -> (OpenAIBackend, Agent) {
         let parameters = gen.apply(to: GenerateParameters(maxTokens: 4096, temperature: 0.7))
+        // The served model's control tokens, when its GGUF file is readable here (a local
+        // llama-server): tool results are sent with them broken (ControlTokenGuard).
+        let modelPath = lock.withLock { servedProps.modelPath }
         let backend = OpenAIBackend(
             baseURL: baseURL, parameters: parameters, systemPrompt: effectiveSystemPrompt(),
-            seedHistory: history)
+            seedHistory: history,
+            controlTokens: modelPath.map(ControlTokenGuard.forGGUF) ?? .init(tokens: []))
         let registry = lock.withLock { self.registry }
         let agent = Agent(backend: backend, registry: registry, guardrails: guardrails)
         agent.delegate = self
