@@ -76,8 +76,11 @@ protocol AgentDelegate: AnyObject, Sendable {
     ///
     /// `toolName` is the exposed tool name - the registry's unique key. It is passed separately
     /// from `title` because an implementation may key a standing decision on it (ACPServer does);
-    /// `title` is display text and must not be parsed for identity.
-    func agentRequestPermission(toolCallId: String, toolName: String, title: String) async
+    /// `title` is display text and must not be parsed for identity. It names the tool and carries
+    /// a bounded one-line form of the arguments; `kind` and `rawInput` (the arguments as pretty
+    /// JSON) are the same values the call's tool card got, for a client that shows them.
+    func agentRequestPermission(
+        toolCallId: String, toolName: String, title: String, kind: String, rawInput: String) async
         -> PermissionOutcome
     func agentTurnUsage(totalTokens: Int, tokensPerSecond: Double)
     /// Whether the conversation holds outside content: a result of a tool the config lists in
@@ -601,14 +604,19 @@ final class Agent: @unchecked Sendable {
         // say, it is taken to hold some, so it asks.
         let holdsOutsideContent = delegate?.agentHoldsOutsideContent() ?? true
         if route.asks(outsideContentSeen: holdsOutsideContent) {
-            // Say why a tool that ran freely so far now asks: the user turned prompts off, and
-            // a prompt with no reason would look like the setting failed.
-            let title = route.gatedOnlyAfterOutsideContent
-                ? "Allow \(name)? This conversation now holds content from outside this Mac."
-                : "Allow \(name)?"
+            // The question carries the action, not only the tool's name: a client may show the
+            // call's card folded, and approving "Allow execute_command?" approves a command
+            // nobody saw. Say why a tool that ran freely so far now asks: the user turned prompts
+            // off, and a prompt with no reason would look like the setting failed.
+            let action = argumentSummary(rawInput)
+            var title = action.isEmpty ? "Allow \(name)?" : "Allow \(name)? \(action)"
+            if route.gatedOnlyAfterOutsideContent {
+                title += " - this conversation now holds content from outside this Mac."
+            }
             let decision =
                 await delegate?.agentRequestPermission(
-                    toolCallId: toolCallID, toolName: name, title: title) ?? .deny
+                    toolCallId: toolCallID, toolName: name, title: title,
+                    kind: toolKind(route.toolName), rawInput: rawInput) ?? .deny
             switch decision {
             case .cancel:
                 delegate?.agentToolCallFinished(

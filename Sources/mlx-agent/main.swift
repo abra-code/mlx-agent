@@ -454,8 +454,9 @@ final class ConsoleAgentDelegate: AgentDelegate, @unchecked Sendable {
         err("[tool_call] \(status):\n\(output)\n")
     }
     func agentToolCallRetitled(id: String, title: String) { err("[tool_call] now: \(title)\n") }
-    func agentRequestPermission(toolCallId: String, toolName: String, title: String) async
-        -> PermissionOutcome
+    func agentRequestPermission(
+        toolCallId: String, toolName: String, title: String, kind: String, rawInput: String
+    ) async -> PermissionOutcome
     {
         // The console runner has no user to ask, so --permission decides every call and there is
         // no "always" to remember; toolName is unused here by design.

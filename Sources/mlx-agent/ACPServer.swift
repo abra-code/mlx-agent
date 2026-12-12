@@ -2017,8 +2017,9 @@ final class ACPServer: @unchecked Sendable, AgentDelegate {
     /// A standing session decision for this tool short-circuits the round-trip entirely: no
     /// request reaches the client, which is the whole point of "always" - the user asked not to
     /// be interrupted about this tool again.
-    func agentRequestPermission(toolCallId: String, toolName: String, title: String) async
-        -> PermissionOutcome
+    func agentRequestPermission(
+        toolCallId: String, toolName: String, title: String, kind: String, rawInput: String
+    ) async -> PermissionOutcome
     {
         let standing = lock.withLock { () -> PermissionOutcome? in
             // Reject wins if a tool is ever in both: fail-closed. It cannot happen today (a
@@ -2051,7 +2052,11 @@ final class ACPServer: @unchecked Sendable, AgentDelegate {
                 "method": "session/request_permission",
                 "params": [
                     "sessionId": sid,
-                    "toolCall": ["toolCallId": toolCallId, "title": title],
+                    // kind and rawInput as on the call's tool_call, so a client that shows
+                    // them beside the question can; the title already carries a short form.
+                    "toolCall": [
+                        "toolCallId": toolCallId, "title": title, "kind": kind, "rawInput": rawInput,
+                    ],
                     // ACP's standard four. The always variants are per TOOL, not per call, so
                     // approving write_file never approves the shell tool: a write is bounded by
                     // the sandbox's writable dirs, while a shell command inside the same sandbox

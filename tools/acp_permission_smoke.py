@@ -549,6 +549,16 @@ def main():
     check("after outside content the held-back tool asks, and reject denies it",
           len(seen) == 1 and denied(upd), f"requests={len(seen)}")
     check("... and its prompt says why", "outside this Mac" in title, f"title={title!r}")
+    # The question carries the action, not only the tool's name: a one-line form of the
+    # arguments in the title, and the call's kind and full input beside it.
+    request_call = (seen[0]["params"].get("toolCall") or {}) if seen else {}
+    first_arg = sorted(CONVERT_ARGS)[0]
+    check("... and its prompt names the arguments",
+          title.startswith("Allow convert_time? " + first_arg + ": ")
+          and str(CONVERT_ARGS[first_arg]) in title, f"title={title!r}")
+    check("... and carries the call's kind and input",
+          request_call.get("kind") == "other" and json.loads(request_call.get("rawInput") or "{}") == CONVERT_ARGS,
+          f"toolCall={request_call!r}")
 
     r = agent.send("session/prime", {"sessionId": sid, "messages": []})
     agent.await_response(r)
