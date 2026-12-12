@@ -67,6 +67,15 @@ protocol GenerationBackend: AnyObject, Sendable {
 
     /// Reset conversational state, keeping configuration (instructions/tools).
     func clear() async
+
+    /// The guard this backend applies to tool results when it renders or sends them, so the
+    /// agent can tell the client which results the model saw altered.
+    func controlTokenGuard() async -> ControlTokenGuard
+}
+
+extension GenerationBackend {
+    /// A backend that breaks nothing in tool results (FoundationBackend: the OS renders the prompt).
+    func controlTokenGuard() async -> ControlTokenGuard { .init(tokens: []) }
 }
 
 /// mlx-swift-lm backend. Owns the conversation and the KV cache, and renders the FULL
@@ -193,10 +202,14 @@ final class MLXBackend: GenerationBackend, @unchecked Sendable {
     private var cache: [KVCache] = []
     private var cachedTokens: [Int] = []
 
+    /// Tool results reach the model as the tools returned them (--keep-control-tokens).
+    private let keepControlTokens: Bool
+
     init(
         container: ModelContainer, instructions: String?, history: [Chat.Message] = [],
-        parameters: GenerateParameters, tools: [ToolSpec]? = nil
+        parameters: GenerateParameters, tools: [ToolSpec]? = nil, keepControlTokens: Bool = false
     ) {
+        self.keepControlTokens = keepControlTokens
         self.container = container
         self.instructions = instructions
         self.parameters = parameters
@@ -287,6 +300,13 @@ final class MLXBackend: GenerationBackend, @unchecked Sendable {
         messages.append(contentsOf: new.dropFirst())
     }
 
+    /// This model's tokens from its tokenizer.json, or none with --keep-control-tokens.
+    func controlTokenGuard() async -> ControlTokenGuard {
+        if keepControlTokens { return .init(tokens: []) }
+        return ControlTokenGuard.forModel(
+            tokenizerDirectory: (try? await container.tokenizerDirectory) ?? URL(fileURLWithPath: "/"))
+    }
+
     private func runPass(
         appending new: [Chat.Message],
         yielding continuation: AsyncThrowingStream<BackendEvent, Error>.Continuation
@@ -304,8 +324,7 @@ final class MLXBackend: GenerationBackend, @unchecked Sendable {
 
         // Tool results are rendered with this model's control tokens broken (ControlTokenGuard).
         // Here rather than on `messages`, so the conversation keeps what the tools returned.
-        let controlTokens = ControlTokenGuard.forModel(
-            tokenizerDirectory: (try? await container.tokenizerDirectory) ?? URL(fileURLWithPath: "/"))
+        let controlTokens = await controlTokenGuard()
         let input = try await processor.prepare(
             input: UserInput(chat: messages.map(controlTokens.defusingToolResult), tools: toolSpecs))
 
@@ -616,6 +635,8 @@ final class OpenAIBackend: GenerationBackend, @unchecked Sendable {
     deinit {
         urlSession.invalidateAndCancel()
     }
+
+    func controlTokenGuard() async -> ControlTokenGuard { controlTokens }
 
     var tools: [ToolSpec]? {
         get { lock.withLock { toolSpecs } }
@@ -1221,6 +1242,20 @@ struct ControlTokenGuard: Sendable {
                     .joined(separator: "|"))
     }
 
+    /// Put before a tool result whose control tokens were broken, so the model knows the text
+    /// it reads is not exactly what the tool returned, for instance when it quotes it to an edit
+    /// tool. Fixed wording: a result that already starts with it is not given a second one.
+    static let note =
+        "[mlx-agent: text in this tool result that matches chat-template control tokens has a"
+        + " space added after its first character, so it reads as plain text. The tool returned"
+        + " it without the space; leave the space out when quoting such text to a tool.]"
+
+    /// Whether `defuse` would change `text`.
+    func breaks(_ text: String) -> Bool {
+        guard let regex else { return false }
+        return regex.firstMatch(in: text, range: NSRange(location: 0, length: (text as NSString).length)) != nil
+    }
+
     func defuse(_ text: String) -> String {
         guard let regex else { return text }
         var current = text
@@ -1244,11 +1279,15 @@ struct ControlTokenGuard: Sendable {
         return current
     }
 
-    /// `message` with its content defused when it is a tool result; any other message unchanged.
+    /// `message` with its content defused when it is a tool result, the note put before it when
+    /// that changed anything; any other message unchanged. The envelope may have put the note
+    /// there already (OutsideContentEnvelope.wrap).
     func defusingToolResult(_ message: Chat.Message) -> Chat.Message {
         guard message.role == .tool else { return message }
+        let content = defuse(message.content)
+        guard content != message.content else { return message }
         var defused = message
-        defused.content = defuse(message.content)
+        defused.content = content.hasPrefix(Self.note) ? content : Self.note + "\n" + content
         return defused
     }
 

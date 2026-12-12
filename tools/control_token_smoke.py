@@ -8,7 +8,8 @@
 # character. This test measures it by prompt size: a conversation is primed with a tool result
 # holding two of the model's control tokens, and again with the same text already broken by hand.
 # Both must cost the same number of tokens. The same pair as a USER message (which is not
-# defused) must differ, or the measurement could not have seen the difference.
+# defused) must differ, or the measurement could not have seen the difference. With
+# --keep-control-tokens the tool result must differ too: the switch turns the breaking off.
 #
 # The tool is get_current_time of a time server that is NOT listed in outsideContentTools, so
 # the outside content envelope (which breaks its own set of shapes) plays no part.
@@ -51,15 +52,29 @@ def main():
         sys.exit(2)
     literal = f"before {tokens[0]} middle {tokens[1]}system after"
     broken = f"before {tokens[0][0]} {tokens[0][1:]} middle {tokens[1][0]} {tokens[1][1:]}system after"
+    # The agent puts this note before a tool result it changed (ControlTokenGuard.note), and adds
+    # none to a result that already starts with it, so the hand-broken tool result carries it too.
+    note = ("[mlx-agent: text in this tool result that matches chat-template control tokens has"
+            " a space added after its first character, so it reads as plain text. The tool"
+            " returned it without the space; leave the space out when quoting such text to a"
+            " tool.]\n")
 
     cfg_path = os.path.join(tempfile.mkdtemp(prefix="control-token-"), "mcp-config.json")
     with open(cfg_path, "w") as f:
         json.dump({"servers": [{"name": "time", "command": time_mcp, "args": []}]}, f)
 
-    agent = Agent([sys.argv[1], "acp", "--backend", "mlx", "--model", model,
-                   "--mcp-config", cfg_path, "--temperature", "0", "--max-new-tokens", "1"])
-    agent.await_response(agent.send("initialize", {"protocolVersion": 1}))
-    sid = agent.await_response(agent.send("session/new", {"cwd": "/tmp"}))["result"]["sessionId"]
+    agent = None
+    sid = None
+
+    def start(*extra):
+        nonlocal agent, sid
+        if agent:
+            agent.close()
+        agent = Agent([sys.argv[1], "acp", "--backend", "mlx", "--model", model,
+                       "--mcp-config", cfg_path, "--temperature", "0", "--max-new-tokens", "1",
+                       *extra])
+        agent.await_response(agent.send("initialize", {"protocolVersion": 1}))
+        sid = agent.await_response(agent.send("session/new", {"cwd": "/tmp"}))["result"]["sessionId"]
 
     def used(history):
         """Tokens the prompt "ok?" costs after priming `history` (one generated token included)."""
@@ -98,16 +113,25 @@ def main():
             fails += 1
 
     try:
+        start()
         user_literal, user_broken = used(as_user(literal)), used(as_user(broken))
         check("the measurement sees control tokens: in a user message they cost fewer tokens",
               None not in (user_literal, user_broken) and user_literal < user_broken,
               f"literal={user_literal} broken={user_broken} tokens={tokens}")
-        tool_literal, tool_broken = used(as_tool(literal)), used(as_tool(broken))
+        tool_literal, tool_broken = used(as_tool(literal)), used(as_tool(note + broken))
         check("in a tool result they are ordinary text: the same cost as the broken text",
               None not in (tool_literal, tool_broken) and tool_literal == tool_broken,
               f"literal={tool_literal} broken={tool_broken}")
+        # --keep-control-tokens: the tool result reaches the model as it came, so the literal
+        # tokens are read as tokens again and the result gets no note.
+        start("--keep-control-tokens")
+        kept_literal, kept_broken = used(as_tool(literal)), used(as_tool(broken))
+        check("with --keep-control-tokens a tool result keeps them: fewer tokens than broken",
+              None not in (kept_literal, kept_broken) and kept_literal < kept_broken,
+              f"literal={kept_literal} broken={kept_broken}")
     finally:
-        agent.close()
+        if agent:
+            agent.close()
     print(f"\n{'ALL PASS' if fails == 0 else str(fails) + ' FAILED'}")
     sys.exit(fails)
 

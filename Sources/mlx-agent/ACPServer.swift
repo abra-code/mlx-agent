@@ -686,7 +686,7 @@ final class ACPServer: @unchecked Sendable, AgentDelegate {
         let registry = lock.withLock { self.registry }
         let backend = MLXBackend(
             container: container, instructions: instructions, history: history,
-            parameters: parameters)
+            parameters: parameters, keepControlTokens: guardrails.keepControlTokens)
         let agent = Agent(backend: backend, registry: registry, guardrails: guardrails)
         agent.delegate = self
         let modeNow = lock.withLock { mode }
@@ -702,8 +702,9 @@ final class ACPServer: @unchecked Sendable, AgentDelegate {
     ) -> (OpenAIBackend, Agent) {
         let parameters = gen.apply(to: GenerateParameters(maxTokens: 4096, temperature: 0.7))
         // The served model's control tokens, when its GGUF file is readable here (a local
-        // llama-server): tool results are sent with them broken (ControlTokenGuard).
-        let modelPath = lock.withLock { servedProps.modelPath }
+        // llama-server): tool results are sent with them broken (ControlTokenGuard), unless
+        // --keep-control-tokens says to send them as the tools returned them.
+        let modelPath = guardrails.keepControlTokens ? nil : lock.withLock { servedProps.modelPath }
         let backend = OpenAIBackend(
             baseURL: baseURL, parameters: parameters, systemPrompt: effectiveSystemPrompt(),
             seedHistory: history,
@@ -2208,6 +2209,18 @@ final class ACPServer: @unchecked Sendable, AgentDelegate {
                         ["type": "content", "content": ["type": "text", "text": output]]
                     ],
                     "rawOutput": output,
+                ]))
+    }
+
+    func agentToolCallRetitled(id: String, title: String) {
+        guard let sid = lock.withLock({ sessionID }) else { return }
+        send(
+            sessionUpdateEnvelope(
+                sid,
+                [
+                    "sessionUpdate": "tool_call_update",
+                    "toolCallId": id,
+                    "title": title,
                 ]))
     }
 

@@ -71,8 +71,10 @@ mlx-agent --version
   `agentInfo.version` and the MCP client identity, so all three cannot drift.
 
 Guardrails (`acp` and `oneshot`): `--max-tool-iters <n>` (0, no cap), `--tool-timeout <sec>`
-(60), `--tool-result-bytes <n>` (32768). A model that loops - the same tool calls getting the
-same results, many rounds in a row - is stopped whatever the cap.
+(60), `--tool-result-bytes <n>` (32768), `--keep-control-tokens` (local tool results keep
+chat-template control tokens unbroken; see [docs/mcp-config.md](docs/mcp-config.md)). A model
+that loops - the same tool calls getting the same results, many rounds in a row - is stopped
+whatever the cap.
 
 ### Backends (`--backend`, default `mlx`)
 

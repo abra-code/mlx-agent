@@ -72,7 +72,14 @@ the model. The set of servers is described by a JSON file passed with `--mcp-con
   envelope; with `--backend mlx`, in every tool result, the loaded model's own control tokens
   from its `tokenizer.json`. With `--backend openai`, the same for the served model's control
   tokens, read from the GGUF file llama-server reports in `/props` when that file is on this
-  Mac; otherwise a local tool's result is passed on as it came.
+  Mac; otherwise a local tool's result is passed on as it came. A result changed this way
+  reaches the model with a one-line note before it saying that a space was added and should be
+  left out when the text is quoted to a tool, and the client's tool card is retitled
+  `<tool> (control tokens broken for the model)` (a `tool_call_update` with `title`); the
+  client's `rawOutput` is always the result as the tool returned it. `--keep-control-tokens`
+  turns the breaking off for local tool results, for work on files that really hold such
+  tokens (chat templates, tokenizer files, prompt data sets); outside content and the
+  summarizer's prompt are broken whatever it says.
 - A server that fails to launch or hand-shake is logged and skipped; its tools are simply
   absent (one broken server does not disable the agent).
 - `mlx-agent tools --mcp-config <json>` introspects a config without loading a model:
@@ -121,6 +128,8 @@ Per-turn tool behavior is bounded (the limits below are CLI-configurable):
 - `--tool-timeout <sec>` (default 60) - per-tool-call timeout.
 - `--tool-result-bytes <n>` (default 32768) - tool results larger than this are truncated
   before being fed back to the model.
+- `--keep-control-tokens` - local tool results reach the model with chat-template control
+  tokens as the tools returned them (see Behavior above).
 
 A model that loops is stopped whatever the cap. A round repeats when its every call - same
 tool, same arguments, same result - matches one from the last 10 rounds. Ten quick repeating

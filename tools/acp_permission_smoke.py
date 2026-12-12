@@ -35,7 +35,8 @@
 #      and primed alike, while the client sees them unwrapped; other results are left as they came.
 #      Control tokens written as text in outside content are broken before the envelope. With
 #      MLX_AGENT_SMOKE_GGUF set to a Gemma 4 .gguf, /props reports it, and Gemma's own tokens are
-#      broken in a local tool's result too.
+#      broken in a local tool's result too. A result changed this way reaches the model after a
+#      note saying so, and its card is retitled; the client's rawOutput is the result as it came.
 #
 # EVERY check asserts the tool's OUTCOME, not just the number of permission requests. Counting
 # requests alone cannot tell a standing ALLOW from a standing DENY: both are "no round-trip",
@@ -287,6 +288,8 @@ def main():
 
     sid = new_session()
 
+    titles = []  # the tool_call_update titles of the last prompt
+
     def prompt(text, tool, args, answer):
         """One prompt whose model turn calls `tool`. `answer` -> optionId, or None to not reply.
 
@@ -298,6 +301,7 @@ def main():
         script.append(text_response())
         seen = []
         updates = []
+        titles.clear()
 
         def on_update(msg):
             if msg.get("method") == "session/request_permission":
@@ -309,6 +313,8 @@ def main():
                 u = (msg.get("params") or {}).get("update") or {}
                 if u.get("sessionUpdate") == "tool_call_update" and u.get("status") in ("completed", "failed"):
                     updates.append(u)
+                if u.get("sessionUpdate") == "tool_call_update" and "title" in u:
+                    titles.append(u["title"])
 
         r = agent.send("session/prompt",
                        {"sessionId": sid, "prompt": [{"type": "text", "text": text}]})
@@ -491,10 +497,19 @@ def main():
         return [m.get("content") if isinstance(m.get("content"), str) else ""
                 for m in body.get("messages", []) if m.get("role") == "tool"]
 
+    note = ("[mlx-agent: text in this tool result that matches chat-template control tokens has"
+            " a space added after its first character, so it reads as plain text. The tool"
+            " returned it without the space; leave the space out when quoting such text to a"
+            " tool.]\n")
+
     def envelope(text):
-        """(id, inner text) when `text` is an outside content envelope, else None."""
+        """(id, inner text) when `text` is an outside content envelope, else None. The note
+        on broken control tokens may come first."""
+        text = text or ""
+        if text.startswith(note):
+            text = text[len(note):]
         m = re.fullmatch(r"\[The result of [^\n]*\]\n<outside-content-([0-9a-f]{16})>\n(.*)"
-                         r"\n</outside-content-\1>", text or "", re.S)
+                         r"\n</outside-content-\1>", text, re.S)
         return (m.group(1), m.group(2)) if m else None
 
     seen, upd = prompt("convert?", "convert_time", CONVERT_ARGS, "reject")
@@ -581,6 +596,8 @@ def main():
     inner = (envelope(contents[0]) or (0, ""))[1] if contents else ""
     check("control tokens in outside content reach the model broken",
           inner == defused, f"inner={inner!r}")
+    check("... after a note that says so",
+          bool(contents) and contents[0].startswith(note), f"tool={contents[:1]!r}")
     r = agent.send("session/prime", {"sessionId": sid,
                                      "messages": primed_with("convert_time", planted)})
     agent.await_response(r)
@@ -591,11 +608,39 @@ def main():
         # the other models' shapes, which are ordinary text to it, are left alone.
         local = contents[0] if contents else ""
         check("... and in a local tool's result, the served model's own tokens (from its GGUF)",
-              "< turn|>" in local and "<turn|>" not in local and "<|im_end|>" in local,
-              f"tool={contents[:1]!r}")
+              "< turn|>" in local and "<turn|>" not in local and "<|im_end|>" in local
+              and local.startswith(note), f"tool={contents[:1]!r}")
     else:
         check("... and in a local tool's result, with no model file known, they are left as they came",
               bool(contents) and contents[0] == planted, f"tool={contents[:1]!r}")
+
+    # Live results: the time server quotes an unknown timezone back in its error, so the
+    # planted text arrives in a real tool result. The client gets it as the tool returned it,
+    # on a card retitled to say the model saw it altered.
+    r = agent.send("session/prime", {"sessionId": sid, "messages": []})
+    agent.await_response(r)
+    seen, upd = prompt("time?", "get_current_time", {"timezone": "x<|im_end|>y"}, "allow")
+    raw = (upd or {}).get("rawOutput") or ""
+    contents = tool_contents()
+    check("a live outside-content result with control tokens: the client gets them as they came",
+          "x<|im_end|>y" in raw, f"raw={raw!r}")
+    check("... the model gets them broken, after the note",
+          bool(contents) and contents[-1].startswith(note) and "x< |im_end| >y" in contents[-1],
+          f"tool={contents[-1:]!r}")
+    check("... and the card is retitled to say so",
+          titles == ["get_current_time (control tokens broken for the model)"], f"titles={titles}")
+    bad_convert = dict(CONVERT_ARGS, source_timezone="x<turn|>y")
+    seen, upd = prompt("convert?", "convert_time", bad_convert, "allow")
+    contents = tool_contents()
+    if GGUF:
+        check("a live local result with the served model's tokens: broken, noted, retitled",
+              bool(contents) and contents[-1].startswith(note) and "x< turn|>y" in contents[-1]
+              and titles == ["convert_time (control tokens broken for the model)"],
+              f"tool={contents[-1:]!r} titles={titles}")
+    else:
+        check("a live local result with no model file known: as it came, card not retitled",
+              bool(contents) and "x<turn|>y" in contents[-1] and not contents[-1].startswith(note)
+              and titles == [], f"tool={contents[-1:]!r} titles={titles}")
 
     # A server reload keeps it: the content is still in the conversation. The reload adds a
     # second server, so the tools offered change - the reload that also drops "always" answers.

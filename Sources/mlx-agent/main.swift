@@ -453,6 +453,7 @@ final class ConsoleAgentDelegate: AgentDelegate, @unchecked Sendable {
     func agentToolCallFinished(id: String, status: String, output: String) {
         err("[tool_call] \(status):\n\(output)\n")
     }
+    func agentToolCallRetitled(id: String, title: String) { err("[tool_call] now: \(title)\n") }
     func agentRequestPermission(toolCallId: String, toolName: String, title: String) async
         -> PermissionOutcome
     {
@@ -491,7 +492,8 @@ func runOneshot(
     case .mlx(let dir):
         let container = try await loadModel(dir, extraEOSTokens: extraEOSTokens)
         backend = MLXBackend(
-            container: container, instructions: systemPrompt, parameters: parameters)
+            container: container, instructions: systemPrompt, parameters: parameters,
+            keepControlTokens: guardrails.keepControlTokens)
     case .openai(let baseURL):
         // No model to load and no RAM gate to run: the weights live in llama-server.
         try await OpenAIBackend.waitForHealth(baseURL: baseURL)
@@ -811,6 +813,11 @@ func usage() {
                                    stopped regardless
           --tool-timeout <sec>     per-tool-call timeout (default: 60)
           --tool-result-bytes <n>  max tool result bytes fed back (default: 32768)
+          --keep-control-tokens    acp/oneshot: give the model local tool results with
+                                   chat-template control tokens as the tools returned them
+                                   (default: broken with a space, and noted); for work on
+                                   chat templates and tokenizer files. Outside content stays
+                                   broken
 
         EXAMPLES:
           mlx-agent acp --mcp-config /path/to/mcp.json
@@ -1008,6 +1015,7 @@ func parseGuardrails(_ args: [String]) -> AgentGuardrails {
     if let v = intOption("--max-tool-iters", in: args) { g.maxToolIterations = max(0, v) }
     if let v = doubleOption("--tool-timeout", in: args) { g.toolTimeout = max(1, v) }
     if let v = intOption("--tool-result-bytes", in: args) { g.resultByteBudget = max(256, v) }
+    g.keepControlTokens = args.contains("--keep-control-tokens")
     return g
 }
 
