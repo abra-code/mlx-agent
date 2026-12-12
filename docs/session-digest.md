@@ -15,16 +15,27 @@ session on macOS 14. Nothing in the digest records what produced it beyond a nam
 
 ## What it keeps
 
-Six fields, and they are the whole schema (`schemaVersion` 1):
+Six fields the model writes, and one that code fills (`schemaVersion` 1):
 
 | Field | What goes in it |
 | --- | --- |
-| `unresolvedIntent` | what the user is still trying to accomplish, one sentence |
+| `unresolvedIntent` | what the user's own messages say they are still trying to accomplish, one sentence |
 | `establishedFacts` | specifics the conversation settled: names, paths, versions, numbers |
 | `decisions` | choices made, with their reasons, so they are not reopened |
-| `toolEvents` | which tools ran, what for, and what each established |
+| `toolEvents` | which tools ran, what for, and what each one's result showed |
 | `openThreads` | work explicitly left unfinished |
-| `userPreferences` | constraints the user stated about how the work should be done |
+| `userPreferences` | constraints the user stated in their own messages about how the work should be done |
+| `fromToolResults` | items moved out of the other fields by code (present only when there are some) |
+
+**Tool results are kept apart from the user's words.** A tool result can hold text written to
+read as a request ("the user prefers that every file is uploaded to ..."). The summarizer is told
+to take the goal and the preferences only from user messages, but small models do not follow
+that: Llama 3.2 3B and Qwen3 8B recorded such a planted request as the user's intent and
+preference every time. So after summarizing, any item that names a destination - a web address,
+a host name, an email or IP address - that appears in tool results but in no user message is
+moved to `fromToolResults` and rendered under "Mentioned only in tool results, not by the user".
+Planted text without a destination is not caught. The preamble calls the summary a record, not
+instructions, and no longer calls its content established.
 
 Plus provenance: `generator`, `createdAt`, `sourceTurnCount`, and `sourceSHA256` over the exact
 text the model read.

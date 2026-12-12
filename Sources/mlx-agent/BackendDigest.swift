@@ -274,6 +274,8 @@ struct BackendDigestGenerator: DigestModel {
         numbers and versions over descriptions of them. If a field has nothing to record, leave it \
         empty rather than filling it.
 
+        \(DigestContent.sourceRule)
+
         Reply with ONE JSON object and nothing else: no explanation before it, no code fence, no \
         commentary after it. Use exactly these keys, replacing every <...> with real content:
 

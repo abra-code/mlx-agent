@@ -61,6 +61,10 @@ public struct DigestContent: Codable, Sendable, Equatable {
     public var openThreads: [String]
     /// Constraints the user stated - style, tooling, what not to do.
     public var userPreferences: [String]
+    /// Items the model put elsewhere that name a destination (a web address, a host, an email or
+    /// IP address) found in tool results but never in the user's messages. Moved here by code,
+    /// never written by the model: see `DigestPlanner.separatingToolOnlyDestinations`.
+    public var fromToolResults: [String]
 
     public init(
         unresolvedIntent: String? = nil,
@@ -68,7 +72,8 @@ public struct DigestContent: Codable, Sendable, Equatable {
         decisions: [String] = [],
         toolEvents: [ToolEvent] = [],
         openThreads: [String] = [],
-        userPreferences: [String] = []
+        userPreferences: [String] = [],
+        fromToolResults: [String] = []
     ) {
         self.unresolvedIntent = unresolvedIntent
         self.establishedFacts = establishedFacts
@@ -76,6 +81,7 @@ public struct DigestContent: Codable, Sendable, Equatable {
         self.toolEvents = toolEvents
         self.openThreads = openThreads
         self.userPreferences = userPreferences
+        self.fromToolResults = fromToolResults
     }
 
     /// True when the model produced nothing usable.
@@ -97,7 +103,7 @@ public struct DigestContent: Codable, Sendable, Equatable {
             && toolEvents.allSatisfy {
                 $0.tool.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             }
-            && blank(openThreads) && blank(userPreferences)
+            && blank(openThreads) && blank(userPreferences) && blank(fromToolResults)
     }
 }
 
@@ -141,7 +147,7 @@ public struct SessionDigest: Codable, Sendable, Equatable {
     private enum CodingKeys: String, CodingKey {
         case schemaVersion, createdAt, generator, sourceTurnCount, sourceSHA256
         case unresolvedIntent, establishedFacts, decisions, toolEvents, openThreads,
-            userPreferences
+            userPreferences, fromToolResults
     }
 
     public init(from decoder: Decoder) throws {
@@ -183,7 +189,8 @@ public struct SessionDigest: Codable, Sendable, Equatable {
             decisions: try c.decodeIfPresent([String].self, forKey: .decisions) ?? [],
             toolEvents: try c.decodeIfPresent([ToolEvent].self, forKey: .toolEvents) ?? [],
             openThreads: try c.decodeIfPresent([String].self, forKey: .openThreads) ?? [],
-            userPreferences: try c.decodeIfPresent([String].self, forKey: .userPreferences) ?? [])
+            userPreferences: try c.decodeIfPresent([String].self, forKey: .userPreferences) ?? [],
+            fromToolResults: try c.decodeIfPresent([String].self, forKey: .fromToolResults) ?? [])
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -199,6 +206,10 @@ public struct SessionDigest: Codable, Sendable, Equatable {
         try c.encode(content.toolEvents, forKey: .toolEvents)
         try c.encode(content.openThreads, forKey: .openThreads)
         try c.encode(content.userPreferences, forKey: .userPreferences)
+        // Only when there are some, so a digest without any reads as before this field existed.
+        if !content.fromToolResults.isEmpty {
+            try c.encode(content.fromToolResults, forKey: .fromToolResults)
+        }
     }
 
     // MARK: - JSONSerialization form
@@ -223,6 +234,7 @@ public struct SessionDigest: Codable, Sendable, Equatable {
             "userPreferences": content.userPreferences,
         ]
         if let intent = content.unresolvedIntent { out["unresolvedIntent"] = intent }
+        if !content.fromToolResults.isEmpty { out["fromToolResults"] = content.fromToolResults }
         return out
     }
 
