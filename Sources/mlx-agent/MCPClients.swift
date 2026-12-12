@@ -98,7 +98,13 @@ enum MCPConfigError: LocalizedError {
 
 enum MCPConfigLoader {
     /// Parse the stdio-direct config file into server configs. A server missing
-    /// `name` or `command` is skipped with a warning rather than failing the whole load.
+    /// `name` or `command`, or with an `args`, `env` or `gatedTools` of the wrong type, is
+    /// skipped with a warning rather than failing the whole load.
+    ///
+    /// WRONG TYPES SKIP THE SERVER. They used to be read as absent, which for `gatedTools` meant
+    /// a typo (a string instead of a list, say) ran every tool of the server without asking, and
+    /// for `args` or `env` started a server other than the one the host described. Not starting
+    /// it is loud; running it differently is silent.
     static func load(_ path: String) throws -> [MCPServerConfig] {
         guard let data = FileManager.default.contents(atPath: path) else {
             throw MCPConfigError.unreadable(path)
@@ -117,9 +123,32 @@ enum MCPConfigLoader {
                     Data("[mlx-agent mcp] skipping server without name/command\n".utf8))
                 continue
             }
-            let args = (entry["args"] as? [String]) ?? []
-            let env = (entry["env"] as? [String: String]) ?? [:]
-            let gated = Set((entry["gatedTools"] as? [String]) ?? [])
+            let shownName = loggable(name, limit: 80)
+            func skip(_ key: String, _ shape: String) {
+                FileHandle.standardError.write(
+                    Data("[mlx-agent mcp] skipping server \(shownName): \(key) is not \(shape)\n".utf8))
+            }
+            let args: [String]
+            if let raw = entry["args"] {
+                guard let list = raw as? [String] else { skip("args", "a list of strings"); continue }
+                args = list
+            } else {
+                args = []
+            }
+            let env: [String: String]
+            if let raw = entry["env"] {
+                guard let map = raw as? [String: String] else { skip("env", "an object of strings"); continue }
+                env = map
+            } else {
+                env = [:]
+            }
+            let gated: Set<String>
+            if let raw = entry["gatedTools"] {
+                guard let list = raw as? [String] else { skip("gatedTools", "a list of tool names"); continue }
+                gated = Set(list)
+            } else {
+                gated = []
+            }
             // A list that is present but not an array of strings is read as empty. For
             // gatedOnlyAfterOutsideContent that keeps every gated tool asking; for
             // outsideContentTools it would let content arrive unnoticed, so a malformed one
@@ -223,9 +252,11 @@ final class MCPServer: @unchecked Sendable {
                 try await client.listTools()
             }.tools
 
+            let gatedCount = tools.filter { config.gatedTools.contains($0.name) }.count
+            let names = tools.map { loggable($0.name, limit: 80) }.joined(separator: ", ")
             FileHandle.standardError.write(
                 Data(
-                    "[mlx-agent mcp] \(config.name): \(tools.count) tools (\(tools.map { loggable($0.name, limit: 80) }.joined(separator: ", ")))\n"
+                    "[mlx-agent mcp] \(config.name): \(tools.count) tools, \(gatedCount) gated (\(names))\n"
                         .utf8))
 
             return MCPServer(

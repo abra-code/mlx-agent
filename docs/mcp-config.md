@@ -36,6 +36,10 @@ the model. The set of servers is described by a JSON file passed with `--mcp-con
 - Each server is spawned as a child process. mlx-agent performs the MCP handshake
   (`initialize` + `tools/list`) at startup and calls `tools/call` per dispatch.
 - A second server with a name already listed is skipped, with a line in the log.
+- A server whose `args`, `env` or `gatedTools` is present but of another type (a string
+  where a list belongs, say) is skipped too, with a line naming the key: read as absent, a
+  mistyped `gatedTools` would run every tool of the server without asking.
+- The log line for each started server counts its tools and how many of them are gated.
 - The tools of all servers are unioned and offered to the model. If two servers export
   the same tool name, the first server keeps the bare name and later ones are exposed as
   `<name>__<tool>`; routing maps the exposed name back to the real one.
@@ -103,7 +107,9 @@ agent may read at any moment) and sends the signal.
 - A server that changed is started anew, and the old process is stopped only once the new
   one answered. If the new one cannot start, the old one keeps serving and the failure is
   logged.
-- A server no longer listed is stopped; a new one is started.
+- A server no longer listed is stopped; a new one is started. A server the file now skips
+  (a mistyped `args`, `env` or `gatedTools`) counts as no longer listed: it is stopped, and
+  the log has both the skip line and the reload line naming it as removed.
 - A file that cannot be read or parsed changes nothing.
 - The reload runs between turns. A signal that arrives during a turn or a summarization
   waits for its end; a prompt that arrives during a reload waits for the reload.

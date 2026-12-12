@@ -730,6 +730,32 @@ def main():
           len(logged) == 1 and b"\x1b" not in logged[0] and b"\x07" not in logged[0]
           and b"not json" in logged[0], f"logged={logged!r}")
 
+    # A server whose gatedTools, args or env has the wrong type is skipped, with a line naming
+    # the key: read as absent, a mistyped gatedTools would run every tool without asking.
+    good = cfg["servers"][0]
+    typo_cfg = {"servers": [dict(good, name="good"),
+                            dict(good, name="badgate", gatedTools="convert_time"),
+                            dict(good, name="nullgate", gatedTools=None),
+                            dict(good, name="badargs", args="--local-timezone"),
+                            dict(good, name="badenv", env={"TZ": 1})]}
+    typo_path = os.path.join(os.path.dirname(cfg_path), "typo-config.json")
+    with open(typo_path, "w") as f:
+        json.dump(typo_cfg, f)
+    p = subprocess.run([agent_bin, "tools", "--mcp-config", typo_path],
+                       capture_output=True, timeout=60)
+    try:
+        listed = [srv["name"] for srv in json.loads(p.stdout)["servers"]]
+    except (ValueError, KeyError, TypeError):
+        listed = None
+    err = p.stderr.decode("utf-8", "replace")
+    check("a server with a mistyped gatedTools, args or env is skipped, saying which key",
+          listed == ["good"] and all(f"skipping server {name}: {key} is not" in err
+                                     for name, key in (("badgate", "gatedTools"), ("nullgate", "gatedTools"),
+                                                       ("badargs", "args"), ("badenv", "env"))),
+          f"listed={listed} stderr={err.strip()[:400]!r}")
+    check("the start line counts the gated tools", "good: 2 tools, 2 gated (" in err,
+          f"stderr={err.strip()[:300]!r}")
+
     server.shutdown()
     print(f"\n{'ALL PASS' if fails == 0 else str(fails) + ' FAILED'}")
     sys.exit(fails)
