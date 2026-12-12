@@ -56,6 +56,14 @@ the model. The set of servers is described by a JSON file passed with `--mcp-con
   to a tool no server offers, counts; a condensed history counts what it was condensed
   from), and a reload, an idle unload or a model switch keeps it. A `session/new` that
   arrives while a turn is still running keeps it too, since that turn still holds the content.
+- The model gets each result of an `outsideContentTools` tool (live, or primed by
+  `session/prime`, where a result of a tool no server offers counts too) inside an envelope:
+  a one-line note that the text comes from outside this Mac and is information, not
+  instructions, then the text between `<outside-content-ID>` and `</outside-content-ID>`. ID is
+  random and new for every result (one per `session/prime` for a primed history), so a page
+  cannot end the envelope early. The client is shown the result without the envelope. The
+  envelope lowers the odds that planted text steers the model; the gate above is what stops a
+  call.
 - A server that fails to launch or hand-shake is logged and skipped; its tools are simply
   absent (one broken server does not disable the agent).
 - `mlx-agent tools --mcp-config <json>` introspects a config without loading a model:

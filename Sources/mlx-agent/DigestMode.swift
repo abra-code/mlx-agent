@@ -85,7 +85,9 @@ func runDigestMode(
     // than by resembling it: empty turns, orphan tool messages, unknown roles and a trailing
     // unanswered tool-call announcement are dropped here exactly as they would be there. A digest
     // made offline and one made in a session must be made from the same text, or this mode cannot
-    // be used to predict what a session will do.
+    // be used to predict what a session will do. One known difference: a session wraps results of
+    // outside-content tools in an envelope (OutsideContentEnvelope), which needs the session's MCP
+    // config to tell those tools apart, so here they are summarized unwrapped.
     let history = ACPServer.primeHistory(from: raw) { digestModeLog($0) }
     let turns = digestTurns(from: history)
     if turns.count != raw.count {

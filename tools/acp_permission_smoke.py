@@ -30,7 +30,9 @@
 #      outsideContentTools tool is in the conversation, then asks and says why. session/prime
 #      recomputes it from the history (a result of a tool no server offers counts), prime []
 #      clears it, a SIGHUP reload keeps it, a session/new in the middle of a turn does not
-#      release that turn's held-back tool, and the list alone gates nothing.
+#      release that turn's held-back tool, and the list alone gates nothing. Results of
+#      outsideContentTools reach the model in an envelope with a new id for every result, live
+#      and primed alike, while the client sees them unwrapped; other results are left as they came.
 #
 # EVERY check asserts the tool's OUTCOME, not just the number of permission requests. Counting
 # requests alone cannot tell a standing ALLOW from a standing DENY: both are "no round-trip",
@@ -46,6 +48,7 @@
 
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -59,6 +62,7 @@ from acp_smoke import Agent
 
 PORT = 8399  # deliberately not 8099: the host app's llama-server owns that one
 script = []  # queued SSE responses, one per /chat/completions call
+requests = []  # the decoded body of every /chat/completions call, in order
 
 
 def sse(chunks):
@@ -111,7 +115,11 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.write(b'{"status":"ok"}')
 
     def do_POST(self):
-        self.rfile.read(int(self.headers["Content-Length"]))
+        body = self.rfile.read(int(self.headers["Content-Length"]))
+        try:
+            requests.append(json.loads(body))
+        except ValueError:
+            requests.append({})
         payload = script.pop(0) if script else text_response()
         # (seconds, payload): answer late, so the test can act between two passes of one turn.
         if isinstance(payload, tuple):
@@ -462,12 +470,40 @@ def main():
     agent.await_response(rid)
     sid = new_session()
 
+    def tool_contents():
+        """The tool messages of the last request the model server got."""
+        body = requests[-1] if requests else {}
+        return [m.get("content") if isinstance(m.get("content"), str) else ""
+                for m in body.get("messages", []) if m.get("role") == "tool"]
+
+    def envelope(text):
+        """(id, inner text) when `text` is an outside content envelope, else None."""
+        m = re.fullmatch(r"\[The result of [^\n]*\]\n<outside-content-([0-9a-f]{16})>\n(.*)"
+                         r"\n</outside-content-\1>", text or "", re.S)
+        return (m.group(1), m.group(2)) if m else None
+
     seen, upd = prompt("convert?", "convert_time", CONVERT_ARGS, "reject")
     check("held-back tool runs without asking before any outside content",
           len(seen) == 0 and ran(upd), f"requests={len(seen)}")
+    contents = tool_contents()
+    check("a result that is not outside content reaches the model as it came",
+          len(contents) == 1 and envelope(contents[0]) is None
+          and contents[0] == (upd or {}).get("rawOutput"), f"tool={contents[-1:]!r}")
     seen, upd = prompt("time?", "get_current_time", TIME_ARGS, "allow")
     check("an outside-content tool that is gated still asks, and runs",
           len(seen) == 1 and ran(upd), f"requests={len(seen)}")
+    contents = tool_contents()
+    raw = (upd or {}).get("rawOutput") or ""
+    wrapped = envelope(contents[-1]) if contents else None
+    check("an outside-content result reaches the model in an envelope, the client unwrapped",
+          wrapped is not None and wrapped[1] == raw and "outside-content" not in raw,
+          f"tool={contents[-1:]!r}")
+    first_id = wrapped[0] if wrapped else None
+    seen, upd = prompt("time?", "get_current_time", TIME_ARGS, "allow")
+    contents = tool_contents()
+    ids = [envelope(c)[0] for c in contents if envelope(c)]
+    check("... with a new id for every result",
+          len(ids) == 2 and ids[0] == first_id and ids[1] != first_id, f"ids={ids}")
     seen, upd = prompt("convert?", "convert_time", CONVERT_ARGS, "reject")
     title = ((seen[0]["params"].get("toolCall") or {}).get("title") or "") if seen else ""
     check("after outside content the held-back tool asks, and reject denies it",
@@ -493,16 +529,27 @@ def main():
     seen, upd = prompt("convert?", "convert_time", CONVERT_ARGS, "reject")
     check("a primed history with an outside-content result holds the tool back",
           len(seen) == 1 and denied(upd), f"requests={len(seen)}")
+    contents = tool_contents()
+    check("... and that primed result reaches the model in an envelope",
+          len(contents) == 2 and (envelope(contents[0]) or (0, ""))[1] == "result",
+          f"tool={contents[:1]!r}")
     r = agent.send("session/prime", {"sessionId": sid, "messages": primed_with("convert_time")})
     agent.await_response(r)
     seen, upd = prompt("convert?", "convert_time", CONVERT_ARGS, "reject")
     check("a primed history with only other results does not",
           len(seen) == 0 and ran(upd), f"requests={len(seen)}")
+    contents = tool_contents()
+    check("... and its primed result reaches the model as it came",
+          len(contents) == 2 and contents[0] == "result", f"tool={contents[:1]!r}")
     r = agent.send("session/prime", {"sessionId": sid, "messages": primed_with("no_such_tool")})
     agent.await_response(r)
     seen, upd = prompt("convert?", "convert_time", CONVERT_ARGS, "reject")
     check("a primed result of a tool no server offers counts as outside content",
           len(seen) == 1 and denied(upd), f"requests={len(seen)}")
+    contents = tool_contents()
+    check("... and is wrapped too",
+          len(contents) == 2 and (envelope(contents[0]) or (0, ""))[1] == "result",
+          f"tool={contents[:1]!r}")
 
     # A server reload keeps it: the content is still in the conversation. The reload adds a
     # second server, so the tools offered change - the reload that also drops "always" answers.

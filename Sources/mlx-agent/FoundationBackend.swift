@@ -301,7 +301,8 @@ final class FoundationBackend: GenerationBackend, InternalToolDispatchingBackend
     ) -> (ToolRunOutcome, Int) {
         guard case .result(let text) = outcome else { return (outcome, 0) }
         guard text.utf8.count > modelFacingResultBytes else { return (outcome, text.utf8.count) }
-        let kept = truncateToBudget(text, modelFacingResultBytes)
+        // Envelope-aware: a plain cut would drop the end marker of an outside-content result.
+        let kept = OutsideContentEnvelope.truncate(text, toBytes: modelFacingResultBytes)
         log(
             "foundation backend: a tool returned \(text.utf8.count) bytes; the model is shown "
                 + "\(kept.utf8.count) of them (the whole result reached the client)")

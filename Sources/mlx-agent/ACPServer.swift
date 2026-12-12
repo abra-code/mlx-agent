@@ -265,6 +265,20 @@ final class ACPServer: @unchecked Sendable, AgentDelegate {
     /// A call to a tool the servers no longer offer counts too: what it returned is unknown, and
     /// the cost of counting it is a prompt, where the cost of not counting it could be a file
     /// sent out unseen.
+    /// The wrap session/prime applies: results of outside-content tools go into an envelope, as
+    /// they do in a live turn (Agent.dispatch). A result of a tool no server offers is wrapped
+    /// too, for the reason it counts as outside content below. One envelope per prime.
+    private func primeOutsideContentWrap() -> (String, String) -> String {
+        let registry = lock.withLock { self.registry }
+        let envelope = OutsideContentEnvelope()
+        return { toolName, content in
+            guard let route = registry?.route(toolName) else {
+                return envelope.wrap(content, toolName: toolName.isEmpty ? "a tool" : toolName)
+            }
+            return route.bringsOutsideContent ? envelope.wrap(content, toolName: toolName) : content
+        }
+    }
+
     private func primedHistoryHoldsOutsideContent(_ raw: [[String: Any]]) -> Bool {
         let registry = lock.withLock { self.registry }
         var callNames: [String: String] = [:]  // tool call id -> exposed tool name
@@ -1108,7 +1122,9 @@ final class ACPServer: @unchecked Sendable, AgentDelegate {
         // staying synchronous. That is the contract - a plain prime is near-instant and every
         // existing client depends on it.
         guard let request = params["condense"] as? [String: Any] else {
-            let history = Self.primeHistory(from: rawMessages) { [weak self] in self?.log($0) }
+            let history = Self.primeHistory(from: rawMessages, wrap: primeOutsideContentWrap()) {
+                [weak self] in self?.log($0)
+            }
             finishPrime(
                 id: id, container: container, history: history, suppliedCount: supplied,
                 wireBytes: wireBytes, extra: [:],
@@ -1149,7 +1165,9 @@ final class ACPServer: @unchecked Sendable, AgentDelegate {
         // than a disconnected one - so neither can simply be captured. The box is honest here:
         // it is written before the Task exists and read only inside it.
         let boxed = PrimeHistoryBox(
-            Self.primeHistory(from: rawMessages) { [weak self] in self?.log($0) })
+            Self.primeHistory(from: rawMessages, wrap: primeOutsideContentWrap()) {
+                [weak self] in self?.log($0)
+            })
         let accepted = boxed.messages.count
         let holdsOutsideContent = primedHistoryHoldsOutsideContent(rawMessages)
         // Stored so session/cancel can reach it. Without that the slot is held for up to
@@ -1916,11 +1934,18 @@ final class ACPServer: @unchecked Sendable, AgentDelegate {
     /// message must answer a tool-call id announced by the nearest preceding assistant
     /// message; orphans are dropped with a log, never fatal. No system role on the wire -
     /// the agent owns its system prompt.
+    ///
+    /// `wrap`, when given, is applied to every tool result with the name of the tool that the
+    /// announcing call named ("" when none did): the live session passes the outside content
+    /// envelope here, so a restored conversation reaches the model the way a live one does.
     static func primeHistory(
-        from raw: [[String: Any]], log: (String) -> Void
+        from raw: [[String: Any]],
+        wrap: ((_ toolName: String, _ content: String) -> String)? = nil,
+        log: (String) -> Void
     ) -> [Chat.Message] {
         var out: [Chat.Message] = []
         var openToolCallIDs: Set<String> = []
+        var callNames: [String: String] = [:]  // tool call id -> tool name, for `wrap`
         var announcementIndex: Int? = nil   // out-index of the most recent assistant WITH calls
         var announcementText = ""
         var announcementAnswered = false
@@ -1938,6 +1963,9 @@ final class ACPServer: @unchecked Sendable, AgentDelegate {
                 if content.isEmpty && (calls?.isEmpty ?? true) { continue }
                 out.append(.assistant(content, toolCalls: calls))
                 openToolCallIDs = Set((calls ?? []).compactMap { $0.id })
+                for call in calls ?? [] {
+                    if let callID = call.id { callNames[callID] = call.function.name }
+                }
                 announcementIndex = openToolCallIDs.isEmpty ? nil : out.count - 1
                 announcementText = content
                 announcementAnswered = false
@@ -1947,7 +1975,7 @@ final class ACPServer: @unchecked Sendable, AgentDelegate {
                     log("prime: dropping orphan tool message at index \(index) (no matching assistant tool call)")
                     continue
                 }
-                out.append(.tool(content, id: callID))
+                out.append(.tool(wrap?(callNames[callID] ?? "", content) ?? content, id: callID))
                 announcementAnswered = true
             default:
                 log("prime: skipping message with unknown role \"\(role)\" at index \(index)")
