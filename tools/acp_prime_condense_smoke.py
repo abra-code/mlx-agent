@@ -203,10 +203,17 @@ def main():
     check("it reports which model summarized", bool(res.get("summarizer")), f"result={res}")
     if want_session:
         # --digest-backend session must not quietly resolve to the on-device model: the whole
-        # point of the flag is to pin WHICH model reads the conversation.
+        # point of the flag is to pin WHICH model reads the conversation. The session's model
+        # reports itself by name when it can be named ("mlx-community/Llama-3.2-3B-Instruct-4bit"
+        # from a Hugging Face cache folder, DigestGeneratorName), else as "session:<engine>".
+        summarizer = str(res.get("summarizer", ""))
+        model_dir = backend_args[backend_args.index("--model") + 1] if "--model" in backend_args else ""
+        repo = next((part[len("models--"):].replace("--", "/", 1)
+                     for part in model_dir.split("/") if part.startswith("models--")), None)
         check("--digest-backend session summarized with the session's model",
-              str(res.get("summarizer", "")).startswith("session:"),
-              f"summarizer={res.get('summarizer')}")
+              summarizer != "apple-foundation-models"
+              and (summarizer.startswith("session:") or summarizer == repo),
+              f"summarizer={summarizer} model={repo}")
 
     digest = res.get("digest") or {}
     check("the digest parses as schemaVersion 1", digest.get("schemaVersion") == 1,
