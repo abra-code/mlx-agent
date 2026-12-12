@@ -45,12 +45,6 @@ import Foundation
 import MCP
 import MLXLMCommon
 
-#if canImport(System)
-    import System
-#else
-    import SystemPackage
-#endif
-
 #if canImport(Darwin)
     import Darwin
 #elseif canImport(Glibc)
@@ -61,6 +55,21 @@ import MLXLMCommon
 /// considered dead - otherwise a spawned process that never answers `initialize` would
 /// hang session/new forever.
 private let mcpHandshakeTimeout: TimeInterval = 30
+/// One message from a server. A tool result reaches the model cut to the agent's byte budget
+/// anyway; a server sending more than this in one message is stopped (MCPLineTransport).
+let mcpMaxMessageBytes = 64 << 20
+
+/// The client of a server whose transport is created first, for the transport's end handler,
+/// and why the connection ended, for the calls it fails.
+private final class ClientSlot: @unchecked Sendable {
+    private let lock = NSLock()
+    private var client: Client?
+    private var end: MCPTransportEnd?
+    func set(_ client: Client) { lock.withLock { self.client = client } }
+    func get() -> Client? { lock.withLock { client } }
+    func ended(_ end: MCPTransportEnd) { lock.withLock { if self.end == nil { self.end = end } } }
+    var endReason: MCPTransportEnd? { lock.withLock { end } }
+}
 
 // MARK: - Config
 
@@ -188,10 +197,11 @@ final class MCPServer: @unchecked Sendable {
     private let process: Process
     private let inPipe: Pipe
     private let outPipe: Pipe
+    private let slot: ClientSlot
 
     private init(
         config: MCPServerConfig, client: Client, tools: [MCP.Tool],
-        process: Process, inPipe: Pipe, outPipe: Pipe
+        process: Process, inPipe: Pipe, outPipe: Pipe, slot: ClientSlot
     ) {
         self.config = config
         self.client = client
@@ -199,6 +209,7 @@ final class MCPServer: @unchecked Sendable {
         self.process = process
         self.inPipe = inPipe
         self.outPipe = outPipe
+        self.slot = slot
     }
 
     /// Spawn the server command and complete the MCP handshake (connect auto-initializes),
@@ -243,12 +254,35 @@ final class MCPServer: @unchecked Sendable {
 
         // Any failure after the process is running must terminate the child, or it
         // orphans to launchd. Bound the handshake so a silent server cannot hang us.
+        // When the connection ends - the server exited, closed its output or sent a message over
+        // the cap - the client is disconnected, which fails every call still waiting at once
+        // rather than at its timeout. A server that sent too much is also stopped.
+        let slot = ClientSlot()
+        let name = config.name
+        let transport = MCPLineTransport(
+            inputFD: readFD, outputFD: writeFD, maxMessageBytes: mcpMaxMessageBytes
+        ) { end in
+            slot.ended(end)
+            switch end {
+            case .messageTooLarge(let limit):
+                FileHandle.standardError.write(
+                    Data(
+                        "[mlx-agent mcp] \(name): a message passed \(limit >> 20) MiB; stopping the server\n"
+                            .utf8))
+                if process.isRunning { process.terminate() }
+            case .readFailed(let code):
+                FileHandle.standardError.write(
+                    Data("[mlx-agent mcp] \(name): reading from the server failed (errno \(code))\n".utf8))
+            case .endOfOutput, .disconnected:
+                break
+            }
+            if let client = slot.get() {
+                Task { await client.disconnect() }
+            }
+        }
         do {
-            let transport = StdioTransport(
-                input: FileDescriptor(rawValue: readFD),
-                output: FileDescriptor(rawValue: writeFD),
-                logger: nil)
             let client = Client(name: "mlx-agent", version: agentVersion)
+            slot.set(client)
             try await withTimeout(mcpHandshakeTimeout) {
                 _ = try await client.connect(transport: transport)  // connect() calls initialize()
             }
@@ -265,9 +299,14 @@ final class MCPServer: @unchecked Sendable {
 
             return MCPServer(
                 config: config, client: client, tools: tools,
-                process: process, inPipe: inPipe, outPipe: outPipe)
+                process: process, inPipe: inPipe, outPipe: outPipe, slot: slot)
         } catch {
             process.terminate()
+            // Also close the connection: a server that ignores SIGTERM, or a child of it that
+            // holds its output, would keep the reader, the descriptors and the client alive.
+            await slot.get()?.disconnect()
+            // The connection ended under the handshake: say why, not "Client disconnected".
+            if error is MCPError, let end = slot.endReason { throw MCPTransportEnded(end: end) }
             throw error
         }
     }
@@ -284,6 +323,8 @@ final class MCPServer: @unchecked Sendable {
         // registered the request (it does so in a task of its own) finds nothing to withdraw,
         // and the wait would run to the timeout.
         try Task.checkCancellation()
+        // A server whose connection already ended: say why rather than "not connected".
+        if let end = slot.endReason { throw MCPTransportEnded(end: end) }
         let client = self.client
         let request: RequestContext<CallTool.Result> = try await client.callTool(
             name: name, arguments: arguments)
@@ -300,6 +341,11 @@ final class MCPServer: @unchecked Sendable {
                 withdraw("the turn was canceled")
             }
             return (result.content, result.isError)
+        } catch let error as MCPError {
+            // The connection ended under the call: say why, not the library's "Client
+            // disconnected".
+            if let end = slot.endReason { throw MCPTransportEnded(end: end) }
+            throw error
         } catch is TimeoutError {
             withdraw("timed out after \(Int(timeout)) s")
             throw TimeoutError()

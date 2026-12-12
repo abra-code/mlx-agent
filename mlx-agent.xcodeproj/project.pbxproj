@@ -59,6 +59,7 @@
 		CBECCD1DBAF69188AFA764DB /* libSandboxProfile.a in Frameworks */ = {isa = PBXBuildFile; fileRef = 0350C9A5F9FDA584C14A1889 /* libSandboxProfile.a */; };
 		CE3923CA77026D356FE7B8C5 /* SchemaIR.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4DC3AE81F0A6C644A84C185D /* SchemaIR.swift */; };
 		CF50B7ADD2A8D452C58F4609 /* MCP in Frameworks */ = {isa = PBXBuildFile; productRef = 44B7BB4DADE8AA62493652DC /* MCP */; };
+		CF84D5460E08229F61C9ADCD /* MCPLineTransport.swift in Sources */ = {isa = PBXBuildFile; fileRef = B510ED4AB484BE1B25A5A5E0 /* MCPLineTransport.swift */; };
 		D1C5E503FCE5B2E95C8244FE /* CumulativeDelta.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2924E4A961842D9A2A21528E /* CumulativeDelta.swift */; };
 		D2C1CCB40B437EF4F0C40175 /* FoundationSupport.swift in Sources */ = {isa = PBXBuildFile; fileRef = 26B40FABDF95D50D51933874 /* FoundationSupport.swift */; };
 		D43E5C3F40B01287984FDAED /* TurnErrorTextTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 326EBA061EDB04554B23319F /* TurnErrorTextTests.swift */; };
@@ -193,6 +194,7 @@
 		A2A348D623424C3F57BDB39C /* BoundedLines.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BoundedLines.swift; sourceTree = "<group>"; };
 		A901288567746C0195E9BE74 /* FoundationModels.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = FoundationModels.framework; path = System/Library/Frameworks/FoundationModels.framework; sourceTree = SDKROOT; };
 		B340C511E75FE9C1A0062B36 /* DigestRendererTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DigestRendererTests.swift; sourceTree = "<group>"; };
+		B510ED4AB484BE1B25A5A5E0 /* MCPLineTransport.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MCPLineTransport.swift; sourceTree = "<group>"; };
 		B550B67CB6DC34E5A5CF1038 /* Bench.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Bench.swift; sourceTree = "<group>"; };
 		B59E70E563B184783946BC95 /* DigestPlannerTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DigestPlannerTests.swift; sourceTree = "<group>"; };
 		BB395B2A3C01027194FEB432 /* FoundationTools.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FoundationTools.swift; sourceTree = "<group>"; };
@@ -291,6 +293,7 @@
 				D48F23012CFB20A5E0D96BE8 /* main.swift */,
 				9B7F370E24C4B3388D09AC6D /* Map.swift */,
 				F55B7D2A87D64A3F9DF47AFF /* MCPClients.swift */,
+				B510ED4AB484BE1B25A5A5E0 /* MCPLineTransport.swift */,
 				469312102E94520E403591DB /* PassGate.swift */,
 				6FF785E5E6C1AAECF8DE386C /* Version.swift */,
 			);
@@ -885,6 +888,7 @@
 				652DF89DC22FFD614218904A /* FoundationTools.swift in Sources */,
 				BCB89A7DFFF472D2E60253C8 /* IdleUnload.swift in Sources */,
 				D5C5669F115D11D3A208E514 /* MCPClients.swift in Sources */,
+				CF84D5460E08229F61C9ADCD /* MCPLineTransport.swift in Sources */,
 				C07F2184454B6B5E903A6801 /* Map.swift in Sources */,
 				01E1D2A9E2E6E32F6F676939 /* PassGate.swift in Sources */,
 				8BCCA115B089CB49D4E0C9F7 /* Version.swift in Sources */,

@@ -152,6 +152,67 @@ def main():
           f"resp={resp} exit={agent.p.poll()}")
 
     agent.close()
+
+    # 4. A large answer is read whole and quickly, and the call completes.
+    def server_config(tag, *mode):
+        path = os.path.join(work, f"{tag}-config.json")
+        with open(path, "w") as f:
+            json.dump({"servers": [{"name": tag, "command": sys.executable,
+                                    "args": [os.path.abspath("tools/hanging_mcp_server.py"),
+                                             os.path.join(work, f"{tag}.jsonl"), *mode]}]}, f)
+        return path
+
+    def logged_agent(config, log, timeout):
+        # stderr to a file, so the agent's own log lines can be checked.
+        return Agent(["/bin/sh", "-c", 'log="$1"; shift; exec "$@" 2>>"$log"', "sh", log,
+                      agent_bin, "acp", "--backend", "openai",
+                      "--base-url", f"http://127.0.0.1:{PORT}/v1",
+                      "--mcp-config", config, "--tool-timeout", str(timeout)])
+
+    stderr_log = os.path.join(work, "agent-stderr.log")
+    agent = logged_agent(server_config("big", "--answer-bytes", str(8 << 20)), stderr_log, 60)
+    agent.await_response(agent.send("initialize", {"protocolVersion": 1}))
+    sid = agent.await_response(agent.send("session/new", {"cwd": "/tmp"}))["result"]["sessionId"]
+    scripted.script.clear()
+    scripted.script.append(scripted.tool_call_response("wait", {}))
+    finished.clear()
+    start = time.time()
+    resp = agent.await_response(agent.send("session/prompt", {
+        "sessionId": sid, "prompt": [{"type": "text", "text": "wait"}]}), on_update=on_update, timeout=60)
+    elapsed = time.time() - start
+    status = finished[-1].get("status") if finished else None
+    out = content_text(finished[-1].get("content")) if finished else ""
+    check("an 8 MiB answer completes the call within seconds",
+          status == "completed" and out.startswith("yyyy") and elapsed < 10,
+          f"status={status} out={out[:40]!r} elapsed={elapsed:.1f}s")
+    agent.close()
+
+    # 5. A server that never ends its message is stopped at the cap, and the call fails at once.
+    flood_log = os.path.join(work, "flood.jsonl")
+    agent = logged_agent(server_config("flood", "--flood"), stderr_log, 60)
+    agent.await_response(agent.send("initialize", {"protocolVersion": 1}))
+    sid = agent.await_response(agent.send("session/new", {"cwd": "/tmp"}))["result"]["sessionId"]
+    scripted.script.clear()
+    scripted.script.append(scripted.tool_call_response("wait", {}))
+    finished.clear()
+    start = time.time()
+    resp = agent.await_response(agent.send("session/prompt", {
+        "sessionId": sid, "prompt": [{"type": "text", "text": "wait"}]}), on_update=on_update, timeout=60)
+    elapsed = time.time() - start
+    out = content_text(finished[-1].get("content")) if finished else ""
+    time.sleep(0.5)
+    with open(stderr_log) as f:
+        logged = f.read()
+    check("a message past 64 MiB stops the server, and says so",
+          "flood: a message passed 64 MiB; stopping the server" in logged, logged[-300:])
+    check("  the call fails long before the tool timeout, saying why, and the turn goes on",
+          finished and finished[-1].get("status") == "failed" and elapsed < 30
+          and "a message larger than 64 MiB" in out
+          and resp.get("result", {}).get("stopReason") == "end_turn",
+          f"out={out[:80]!r} elapsed={elapsed:.1f}s resp={str(resp)[:120]}")
+    check("  and the agent is still running", agent.p.poll() is None, f"exit={agent.p.poll()}")
+    agent.close()
+
     server.shutdown()
     print(f"\n{'ALL PASS' if fails == 0 else str(fails) + ' FAILED'}")
     sys.exit(fails)
