@@ -246,8 +246,18 @@ final class Agent: @unchecked Sendable {
     /// errors from before it - a loop made by the agent itself. Repeats now run; ToolLoopWatch is
     /// what stops a model that repeats without getting anywhere.
     private let dupLock = NSLock()
-    /// Numbers the calls of a turn, to name one that arrived without an id. Reset per turn.
+    /// Numbers every call this agent dispatches, for its id on the wire. Never reset: with the
+    /// agent's random prefix (`wireIDPrefix`) an id names one call only, however many turns run.
     private var callSerial = 0
+    /// The client is given ids the engine made, never the model's: a model's id is whatever it
+    /// wrote, so a steered model could reuse an earlier call's id and make the client update that
+    /// call's card (ChatView applies an update to the first card with the id). Random per agent,
+    /// so an agent rebuilt for a new session or a restore does not repeat the last one's ids. The
+    /// model's own id stays in the conversation, where its template pairs call and result.
+    private let wireIDPrefix: String = {
+        var generator = SystemRandomNumberGenerator()
+        return String(UInt32.random(in: 0...UInt32.max, using: &generator), radix: 16)
+    }()
     private var inFlight: Set<String> = []
     private var dupWaiters: [String: [CheckedContinuation<DispatchResult, Never>]] = [:]
     /// The last outcome per in-flight key, success or failure, for a waiter that registers just
@@ -294,7 +304,6 @@ final class Agent: @unchecked Sendable {
         // A new turn, and a new epoch: anything still in flight from the last one keeps running
         // (nothing can stop it) but no call of this turn can join it.
         dupLock.withLock {
-            callSerial = 0
             // `inFlight` and `dupWaiters` are deliberately NOT cleared: a straggler still owns
             // its key and must be able to release it. They are turn-qualified instead, so this
             // turn cannot collide with what is left of the last one. `lastOutcomes` and
@@ -381,7 +390,7 @@ final class Agent: @unchecked Sendable {
                 delegate?.agentEmitText(
                     kind: .message,
                     "\n[the model's tool call"
-                        + (rejection.toolName.map { " to \($0)" } ?? "")
+                        + (rejection.toolName.map { " to \(loggable($0, limit: 80))" } ?? "")
                         + " could not be used (\(rejection.reason.rawValue)); ignored]\n")
             }
 
@@ -489,7 +498,7 @@ final class Agent: @unchecked Sendable {
             lastOutcomes.removeValue(forKey: claimKey)
             return .owner(seen)
         }
-        let toolCallID = call.id ?? "tc-\(name)-\(claim.seen)"
+        let toolCallID = "tc-\(wireIDPrefix)-\(claim.seen)"
 
         // A call that joined an identical one running at the same moment: reported on the wire
         // like any other, with the shared result.
@@ -550,7 +559,7 @@ final class Agent: @unchecked Sendable {
         }
 
         guard let registry, let route = registry.route(name) else {
-            let msg = "{\"error\": \"unknown tool: \(name)\"}"
+            let msg = errorJSON("unknown tool: \(loggable(name, limit: 80))")
             delegate?.agentToolCallStarted(
                 id: toolCallID, title: name, kind: "other", rawInput: rawInput)
             delegate?.agentToolCallFinished(id: toolCallID, status: "failed", output: msg)
@@ -606,7 +615,7 @@ final class Agent: @unchecked Sendable {
             output = "{\"error\": \"tool timed out after \(Int(guardrails.toolTimeout))s\"}"
             status = "failed"
         } catch {
-            output = "{\"error\": \"tool call failed: \(error.localizedDescription)\"}"
+            output = errorJSON("tool call failed: \(error.localizedDescription)")
             status = "failed"
         }
         // Recorded whatever the status: an error from a fetch can quote the page that caused it.
@@ -635,8 +644,7 @@ final class Agent: @unchecked Sendable {
 
     // MARK: - In-flight coalescing
 
-    /// What claiming an in-flight key found. `seen` is only for naming a tool call that arrived
-    /// without an id.
+    /// What claiming an in-flight key found. `seen` is the call's serial, for its id on the wire.
     private enum DupClaim {
         case joining(Int)
         case owner(Int)
@@ -727,6 +735,49 @@ func prettyArguments(_ call: ToolCall) -> String {
         return s
     }
     return String(decoding: data, as: UTF8.self)
+}
+
+/// `{"error": message}` as JSON, escaped: the message can hold a model's tool name or a server's
+/// error text, and a quote or a newline in either would otherwise break the JSON the model and
+/// the tool card get.
+func errorJSON(_ message: String) -> String {
+    guard let data = try? JSONSerialization.data(
+            withJSONObject: ["error": message], options: [.withoutEscapingSlashes]),
+        let text = String(data: data, encoding: .utf8)
+    else { return "{\"error\": \"tool call failed\"}" }
+    return text
+}
+
+/// Text from outside the engine (a model, a tool server, a client, llama-server) made fit for one
+/// log line or one error message: control and format characters (escape sequences, bidirectional
+/// overrides) and runs of whitespace become one space, and the result is cut at `limit` Unicode
+/// scalars with "..." after it. Scalars, not Characters: one base letter with twenty thousand
+/// combining marks is one Character, and a cap in Characters would pass it whole. The scan is
+/// bounded too, so a megabyte of whitespace is not walked to produce nothing.
+func loggable(_ value: String, limit: Int = 160) -> String {
+    let strip = CharacterSet.whitespacesAndNewlines.union(.controlCharacters)
+    let scanned = max(4096, limit * 4)
+    var out = String.UnicodeScalarView()
+    var gap = false
+    var truncated = false
+    for scalar in value.unicodeScalars.prefix(scanned) {
+        if strip.contains(scalar) {
+            gap = !out.isEmpty
+            continue
+        }
+        if out.count + (gap ? 2 : 1) > limit {
+            truncated = true
+            break
+        }
+        if gap {
+            out.append(" ")
+            gap = false
+        }
+        out.append(scalar)
+    }
+    // Not `count > scanned`: that walks the whole value, which is the walk the bound is for.
+    if !truncated, !value.unicodeScalars.dropFirst(scanned).isEmpty { truncated = true }
+    return truncated ? String(out) + "..." : String(out)
 }
 
 /// Truncate a string to a UTF-8 byte budget on a codepoint boundary, appending a marker

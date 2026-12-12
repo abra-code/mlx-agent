@@ -335,6 +335,16 @@ def main():
     seen, upd = prompt("time?", "get_current_time", TIME_ARGS, "allow")
     check("a gated tool asks, and allow runs it", len(seen) == 1 and ran(upd),
           f"requests={len(seen)} status={upd and upd.get('status')}")
+    first_id = (upd or {}).get("toolCallId")
+    seen_again, upd_again = prompt("time?", "get_current_time", TIME_ARGS, "allow")
+    second_id = (upd_again or {}).get("toolCallId")
+    # The model server names the call "call_get_current_time" in both turns; the client must
+    # get the engine's ids, one per call, so a model cannot point one card at another.
+    check("the client gets the engine's tool-call ids, a new one for every call",
+          bool(first_id) and bool(second_id) and first_id != second_id
+          and not first_id.startswith("call_") and seen
+          and seen[0]["params"]["toolCall"]["toolCallId"] == first_id,
+          f"ids={first_id!r} {second_id!r}")
     opts = seen[0]["params"]["options"] if seen else []
     got = {o["optionId"]: o["kind"] for o in opts}
     want = {"allow": "allow_once", "allow_always": "allow_always",
@@ -704,6 +714,22 @@ def main():
           len(seen) == 0 and ran(upd), f"requests={len(seen)}")
 
     agent.close()
+
+    # Text from outside reaches the log cleaned: a client line that is not JSON, holding a
+    # terminal escape sequence, is logged without its control characters.
+    p = subprocess.Popen([agent_bin, "acp", "--backend", "openai",
+                          "--base-url", f"http://127.0.0.1:{PORT}/v1"],
+                         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    try:
+        _, err = p.communicate(b"\x1b]0;planted title\x07 \x1b[31mnot json\n", timeout=30)
+    except subprocess.TimeoutExpired:
+        p.kill()
+        _, err = p.communicate()
+    logged = [line for line in err.split(b"\n") if b"dropping non-JSON line" in line]
+    check("a client's non-JSON line is logged without its control characters",
+          len(logged) == 1 and b"\x1b" not in logged[0] and b"\x07" not in logged[0]
+          and b"not json" in logged[0], f"logged={logged!r}")
+
     server.shutdown()
     print(f"\n{'ALL PASS' if fails == 0 else str(fails) + ' FAILED'}")
     sys.exit(fails)

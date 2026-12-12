@@ -1298,7 +1298,7 @@ private final class OpenAIMapEngine: MapEngine, @unchecked Sendable {
             }
             guard http.statusCode == 200 else {
                 var errBody = ""
-                for try await line in bytes.lines { errBody = String(line.prefix(1000)); break }
+                for try await line in bytes.lines { errBody = loggable(line, limit: 1000); break }
                 handle.cancel()
                 throw Self.error("llama-server returned HTTP \(http.statusCode): \(errBody)")
             }

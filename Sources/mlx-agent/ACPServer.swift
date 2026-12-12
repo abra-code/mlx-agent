@@ -482,7 +482,7 @@ final class ACPServer: @unchecked Sendable, AgentDelegate {
         guard let data = line.data(using: .utf8),
             let msg = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
         else {
-            log("dropping non-JSON line: \(line.prefix(160))")
+            log("dropping non-JSON line: \(loggable(line))")
             return
         }
         guard let method = msg["method"] as? String else {
@@ -536,7 +536,7 @@ final class ACPServer: @unchecked Sendable, AgentDelegate {
             if id != nil {
                 respondError(id, -32601, "method not supported by mlx-agent: \(method)")
             } else {
-                log("unhandled notification: \(method)")
+                log("unhandled notification: \(loggable(method, limit: 80))")
             }
         }
     }
@@ -967,7 +967,7 @@ final class ACPServer: @unchecked Sendable, AgentDelegate {
                 // Reply with a JSON-RPC error, not an out-of-spec stopReason. ACP's
                 // StopReason enum has no "error" member. Log the RAW message (for debugging) but
                 // send the client a message a user can act on (see userFacingTurnError).
-                self.log("turn failed: \(message)")
+                self.log("turn failed: \(loggable(message, limit: 1100))")
                 self.respondError(id, -32000, Self.userFacingTurnError(message))
             case .stop(let reason):
                 self.log("turn resolved: stopReason=\(reason)")
@@ -996,7 +996,7 @@ final class ACPServer: @unchecked Sendable, AgentDelegate {
         // "ignoring - unknown session".
         let (task, ourSid) = lock.withLock { (promptTask, sessionID) }
         if let reqSid = params["sessionId"] as? String, let ourSid, reqSid != ourSid {
-            log("cancel: ignoring - unknown session \(reqSid)")
+            log("cancel: ignoring - unknown session \(loggable(reqSid, limit: 80))")
             return
         }
         // A condensation is cancellable and can otherwise hold the session for minutes; Stop
@@ -1359,38 +1359,7 @@ final class ACPServer: @unchecked Sendable, AgentDelegate {
     /// value is capped - the point is to let a person recognize what they sent, not to reproduce
     /// it.
     private static func describeBackendValue(_ value: String) -> String {
-        // SCALARS, NOT CHARACTERS. A `Character` is a grapheme cluster, so one base letter
-        // followed by twenty thousand combining marks counts as ONE - a cap measured in
-        // Characters passes it through whole, which is 40 KB into `reason` and into a single log
-        // line. Measured, not theorized.
-        //
-        // Controls are stripped alongside whitespace: `isWhitespace` is Unicode White_Space,
-        // which does not include ESC, so a value carrying terminal escapes would arrive intact at
-        // a terminal reading the log. The scan is bounded too, so a megabyte of whitespace cannot
-        // be walked in full to produce nothing.
-        let strip = CharacterSet.whitespacesAndNewlines.union(.controlCharacters)
-        let limit = 40
-        let scanned = 4096
-        var out = String.UnicodeScalarView()
-        var gap = false
-        var truncated = false
-        for scalar in value.unicodeScalars.prefix(scanned) {
-            if strip.contains(scalar) {
-                gap = !out.isEmpty
-                continue
-            }
-            if out.count + (gap ? 2 : 1) > limit {
-                truncated = true
-                break
-            }
-            if gap {
-                out.append(" ")
-                gap = false
-            }
-            out.append(scalar)
-        }
-        if !truncated, value.unicodeScalars.count > scanned { truncated = true }
-        return truncated ? String(out) + "..." : String(out)
+        loggable(value, limit: 40)
     }
 
     private static func condenseOverrides(from request: [String: Any]) -> CondenseOverrides {
@@ -1983,7 +1952,7 @@ final class ACPServer: @unchecked Sendable, AgentDelegate {
                 out.append(.tool(wrap?(callNames[callID] ?? "", content) ?? content, id: callID))
                 announcementAnswered = true
             default:
-                log("prime: skipping message with unknown role \"\(role)\" at index \(index)")
+                log("prime: skipping message with unknown role \"\(loggable(role, limit: 40))\" at index \(index)")
             }
         }
         // A TRAILING tool-call announcement with no results after it would leave the
@@ -2044,7 +2013,7 @@ final class ACPServer: @unchecked Sendable, AgentDelegate {
             return nil
         }
         if let standing {
-            log("permission: \(toolName) -> \(standing == .allow ? "allow" : "deny") (standing)")
+            log("permission: \(loggable(toolName, limit: 80)) -> \(standing == .allow ? "allow" : "deny") (standing)")
             return standing
         }
 
@@ -2090,7 +2059,7 @@ final class ACPServer: @unchecked Sendable, AgentDelegate {
             return p
         }
         guard let pending else {
-            log("response for unknown/expired request id \(id); dropping")
+            log("response for unknown/expired request id \(loggable("\(id)", limit: 80)); dropping")
             return
         }
         // result: { outcome: { outcome: "selected", optionId } } | { outcome: "cancelled" }
@@ -2141,9 +2110,9 @@ final class ACPServer: @unchecked Sendable, AgentDelegate {
             return false
         }
         if stale {
-            log("permission: \(verb) \(pending.toolName) ignored - answered for a replaced session")
+            log("permission: \(verb) \(loggable(pending.toolName, limit: 80)) ignored - answered for a replaced session")
         } else {
-            log("permission: \(verb) \(pending.toolName) for this session")
+            log("permission: \(verb) \(loggable(pending.toolName, limit: 80)) for this session")
         }
     }
 
@@ -2234,7 +2203,7 @@ final class ACPServer: @unchecked Sendable, AgentDelegate {
             outsideContentSeen = true
             return !was
         }
-        if first { log("outside content: \(toolName) brought some into the conversation") }
+        if first { log("outside content: \(loggable(toolName, limit: 80)) brought some into the conversation") }
     }
 
     func agentTurnUsage(totalTokens: Int, tokensPerSecond: Double) {
@@ -2359,7 +2328,7 @@ final class ACPServer: @unchecked Sendable, AgentDelegate {
 
     private func respondError(_ id: Int?, _ code: Int, _ message: String) {
         guard let id else {
-            log("error for a notification (\(message)); nothing to reply to")
+            log("error for a notification (\(loggable(message))); nothing to reply to")
             return
         }
         send(["jsonrpc": "2.0", "id": id, "error": ["code": code, "message": message]])

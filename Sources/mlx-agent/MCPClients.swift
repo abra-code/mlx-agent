@@ -225,7 +225,7 @@ final class MCPServer: @unchecked Sendable {
 
             FileHandle.standardError.write(
                 Data(
-                    "[mlx-agent mcp] \(config.name): \(tools.count) tools (\(tools.map { $0.name }.joined(separator: ", ")))\n"
+                    "[mlx-agent mcp] \(config.name): \(tools.count) tools (\(tools.map { loggable($0.name, limit: 80) }.joined(separator: ", ")))\n"
                         .utf8))
 
             return MCPServer(
@@ -446,7 +446,7 @@ final class MCPToolRegistry: @unchecked Sendable {
         } catch {
             FileHandle.standardError.write(
                 Data(
-                    "[mlx-agent mcp] server \(config.name) failed to launch: \(error.localizedDescription)\n"
+                    "[mlx-agent mcp] server \(config.name) failed to launch: \(loggable(error.localizedDescription, limit: 400))\n"
                         .utf8))
             return nil
         }

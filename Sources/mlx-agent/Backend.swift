@@ -452,8 +452,8 @@ final class MLXBackend: GenerationBackend, @unchecked Sendable {
                     continuation.yield(.toolCall(call))
                 } else {
                     log("rejected tool call: \(rejection.reason.rawValue)"
-                        + (rejection.toolName.map { " (\($0))" } ?? "")
-                        + (rejection.detail.map { ": \($0)" } ?? ""))
+                        + (rejection.toolName.map { " (\(loggable($0, limit: 80)))" } ?? "")
+                        + (rejection.detail.map { ": \(loggable($0))" } ?? ""))
                     continuation.yield(.rejectedToolCall(rejection))
                 }
             case .info(let info):
@@ -822,7 +822,7 @@ final class OpenAIBackend: GenerationBackend, @unchecked Sendable {
             // body from being walked line by line.
             var body = ""
             for try await line in bytes.lines {
-                body = String(line.prefix(1000))
+                body = loggable(line, limit: 1000)
                 break
             }
             handle.cancel()   // we are abandoning the response; do not leave the task running
@@ -852,7 +852,7 @@ final class OpenAIBackend: GenerationBackend, @unchecked Sendable {
             guard let data = payload.data(using: .utf8),
                 let frame = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
             else {
-                log("dropping unparseable SSE frame: \(payload.prefix(160))")
+                log("dropping unparseable SSE frame: \(loggable(payload))")
                 continue
             }
             if let u = frame["usage"] as? [String: Any] {
@@ -1181,7 +1181,9 @@ private struct ToolCallAccumulator {
                 guard let decoded = try? JSONDecoder().decode(
                     [String: JSONValue].self, from: Data(trimmed.utf8))
                 else {
-                    log("dropping tool call \(partial.name): unparseable arguments (\(trimmed.prefix(160)))")
+                    // The length, not the text: the arguments can be file content the model was writing.
+                    log("dropping tool call \(loggable(partial.name, limit: 80)): unparseable arguments"
+                        + " (\(trimmed.utf8.count) bytes)")
                     continue
                 }
                 arguments = decoded
