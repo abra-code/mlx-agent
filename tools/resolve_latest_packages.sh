@@ -4,9 +4,10 @@
 # still blocks.
 #
 # The app update scripts (Cadabra's update-cadabra.sh, Interpreter's update_interpreter.sh) run
-# this before every agent build, so a shipped agent never quietly carries a months-old MLX. It
-# lives HERE, not in each app repo, because every step below exists to dodge a trap of this
-# repo's package graph, and two copies of that knowledge had already drifted apart.
+# this before every agent build (Cadabra with --check by default), so a shipped agent never
+# quietly carries a months-old MLX (or, with --check, never without saying so). It lives
+# HERE, not in each app repo, because every step below exists to dodge a trap of this repo's
+# package graph, and two copies of that knowledge had already drifted apart.
 #
 # Three traps, each of which leaves the build green on old versions without a word:
 #
@@ -33,9 +34,16 @@
 # update lands as a git diff here - deliberately: Package.resolved is committed so new versions
 # get reviewed.
 #
-# Usage: tools/resolve_latest_packages.sh [--no-upstream-check]
-# Exit status: 0 resolved (held-back releases are reported, not fatal); 1 failed, previous pins
-# restored; 2 usage error; 128+N interrupted by signal N, previous pins restored.
+# --check resolves the same way, lists every pin the newest allowed versions would move (lines
+# "NEWER: <package> <old> -> <new>", for a caller to collect), and then puts the previous pins back,
+# so a release can be built from the committed versions while an update is still impossible to
+# miss. Its checkouts under build/SourcePackages are left at the new versions; the next build
+# re-checks out what Package.resolved names, since that file wins (trap 1).
+#
+# Usage: tools/resolve_latest_packages.sh [--check] [--no-upstream-check]
+# Exit status: 0 resolved (held-back releases are reported, not fatal), or with --check nothing
+# newer; 3 with --check, newer versions are out (the pins are back as they were); 1 failed,
+# previous pins restored; 2 usage error; 128+N interrupted by signal N, previous pins restored.
 
 SCRIPT_DIR="$(CDPATH= cd -P -- "$(/usr/bin/dirname -- "$0")" && pwd)"
 REPO_ROOT="$(CDPATH= cd -P -- "$SCRIPT_DIR/.." && pwd)"
@@ -45,13 +53,17 @@ SOURCE_PACKAGES="$REPO_ROOT/build/SourcePackages"
 PIN_AWK="$SCRIPT_DIR/package_pin_versions.awk"
 
 DO_UPSTREAM_CHECK="yes"
+CHECK_ONLY="no"
 while [ $# -gt 0 ]; do
     case "$1" in
         --no-upstream-check) DO_UPSTREAM_CHECK="no" ;;
+        --check) CHECK_ONLY="yes" ;;
         --help|-h)
-            echo "Usage: $0 [--no-upstream-check]"
+            echo "Usage: $0 [--check] [--no-upstream-check]"
             echo "  Re-resolve mlx-agent's packages to the newest versions project.yml allows,"
             echo "  then report direct dependencies whose newest release a version range blocks."
+            echo "  --check              list what would move, then put the previous pins back"
+            echo "                       (exit 3 when newer versions are out, 0 when not)"
             echo "  --no-upstream-check  skip that report (it queries each package's git remote)"
             exit 0 ;;
         *) echo "Unknown option: $1 (see --help)" >&2; exit 2 ;;
@@ -163,6 +175,26 @@ report_downgrades() {
     done
 }
 
+# One "NEWER:" line per pin that differs between the two tables: a new version, a package the
+# new resolution adds, or one it drops. Printed plainly (no color), since callers collect them.
+report_newer() {
+    local _old_pins="$1"
+    local _new_pins="$2"
+    local _id
+    local _ver
+    printf '%s\n' "$_new_pins" | while read -r _id _ver; do
+        [ -n "$_id" ] || continue
+        local _was="$(printf '%s\n' "$_old_pins" | /usr/bin/awk -v id="$_id" '$1 == id { print $2 }')"
+        [ "$_was" = "$_ver" ] && continue
+        echo "    NEWER: $_id ${_was:-(not pinned)} -> $_ver"
+    done
+    printf '%s\n' "$_old_pins" | while read -r _id _ver; do
+        [ -n "$_id" ] || continue
+        local _now="$(printf '%s\n' "$_new_pins" | /usr/bin/awk -v id="$_id" '$1 == id { print $2 }')"
+        [ -n "$_now" ] || echo "    NEWER: $_id $_ver -> (no longer needed)"
+    done
+}
+
 # For each package project.yml names directly, compare the resolved version with the newest
 # release tag upstream. A gap means a version range is holding it back - project.yml's own, or
 # one in another package's manifest (mlx-swift is capped by mlx-swift-lm's, for instance).
@@ -208,7 +240,11 @@ report_held_back() {
 [ -d "$PROJECT" ] || fail "No $PROJECT - run this from an mlx-agent checkout"
 [ -f "$PIN_AWK" ] || fail "No $PIN_AWK - it ships beside this script"
 
-echo "  Re-resolving mlx-agent's SPM dependencies to the newest versions project.yml allows..."
+if [ "$CHECK_ONLY" = "yes" ]; then
+    echo "  Checking for newer versions of mlx-agent's SPM dependencies (the pins are put back after)..."
+else
+    echo "  Re-resolving mlx-agent's SPM dependencies to the newest versions project.yml allows..."
+fi
 
 WORK_DIR="$(/usr/bin/mktemp -d "${TMPDIR:-/tmp}/mlx-agent-resolve.XXXXXX")"
 [ -n "$WORK_DIR" ] && [ -d "$WORK_DIR" ] || fail "mktemp failed"
@@ -256,6 +292,34 @@ fi
 NEW_PINS="$(pin_versions "$RESOLVED")"
 if [ -z "$NEW_PINS" ]; then
     fail_restoring "Resolution produced an unreadable Package.resolved - no pins in it"
+fi
+
+if [ "$CHECK_ONLY" = "yes" ]; then
+    # The held-back report reads the file just resolved, so it runs before the pins go back.
+    if [ "$DO_UPSTREAM_CHECK" = "yes" ]; then
+        report_held_back
+    fi
+    restore_pins
+    restored=$?
+    if [ "$restored" -ne 0 ]; then
+        set_recovery_hint
+        fail "Could NOT put back $RESOLVED after the check; $RECOVERY_HINT"
+    fi
+    PINS_MOVED="no"
+    if [ "$NEW_PINS" = "$OLD_PINS" ]; then
+        echo "  The committed package versions are the newest allowed."
+        cleanup
+        exit 0
+    fi
+    echo "  ${YELLOW}=====================================================================${RESET}"
+    echo "  ${YELLOW}NEWER PACKAGE VERSIONS ARE OUT for mlx-agent; the pins are unchanged:${RESET}"
+    report_newer "$OLD_PINS" "$NEW_PINS"
+    report_downgrades "$OLD_PINS" "$NEW_PINS"
+    echo "  ${YELLOW}Run tools/resolve_latest_packages.sh without --check to take them; test,${RESET}"
+    echo "  ${YELLOW}then commit Package.resolved in $REPO_ROOT${RESET}"
+    echo "  ${YELLOW}=====================================================================${RESET}"
+    cleanup
+    exit 3
 fi
 PINS_MOVED="no"
 
