@@ -17,7 +17,7 @@
 //       "servers": [
 //         {
 //           "name":       "local",              // required: unique label for the server
-//           "command":    "/abs/path/to/exe",   // required: executable (abs path or on PATH)
+//           "command":    "/abs/path/to/exe",   // required: absolute path, or a bare name on PATH
 //           "args":       ["--flag", "value"],  // optional: argv passed to command
 //           "env":        { "KEY": "VALUE" },   // optional: added to the inherited environment
 //           "gatedTools": ["write_file", ...],  // optional: tools requiring permission first
@@ -91,6 +91,45 @@ struct MCPServerConfig: Sendable {
     func bringsOutsideContent(_ tool: String) -> Bool {
         everyToolBringsOutsideContent || outsideContentTools.contains(tool)
     }
+}
+
+/// Why a server's `command` names no program that may be run.
+enum MCPCommandError: LocalizedError {
+    case relativePath(String)
+    case notOnPath(String)
+
+    var errorDescription: String? {
+        switch self {
+        case .relativePath(let c):
+            return "command \"\(c)\" is a relative path; give an absolute path or a bare name to look up on PATH"
+        case .notOnPath(let c):
+            return "no executable file named \"\(c)\" in any absolute folder on the server's PATH"
+        }
+    }
+}
+
+/// The program a server's `command` names: an absolute path as given, or a bare name looked up
+/// in the PATH of the server's own environment, skipping empty and relative entries.
+///
+/// NEVER THE WORKING DIRECTORY. Given a bare name, Process runs a file of that name in the
+/// working directory, which is usually the project folder, so a cloned repository could plant a
+/// server there; and it never searches PATH. A relative path, `./server` or `bin/server`, would
+/// be read against the same folder, so it is refused rather than resolved.
+func resolveServerCommand(_ command: String, environment: [String: String]) throws -> String {
+    if command.hasPrefix("/") { return command }
+    if command.contains("/") { throw MCPCommandError.relativePath(command) }
+    let fm = FileManager.default
+    for dir in (environment["PATH"] ?? "").split(separator: ":", omittingEmptySubsequences: true)
+    where dir.hasPrefix("/") {
+        let candidate = (dir.hasSuffix("/") ? String(dir) : dir + "/") + command
+        var isDirectory: ObjCBool = false
+        if fm.fileExists(atPath: candidate, isDirectory: &isDirectory), !isDirectory.boolValue,
+            fm.isExecutableFile(atPath: candidate)
+        {
+            return candidate
+        }
+    }
+    throw MCPCommandError.notOnPath(command)
 }
 
 enum MCPConfigError: LocalizedError {
@@ -215,11 +254,12 @@ final class MCPServer: @unchecked Sendable {
     /// Spawn the server command and complete the MCP handshake (connect auto-initializes),
     /// then fetch its tool list. Throws if the process can't launch or the handshake fails.
     static func launch(_ config: MCPServerConfig) async throws -> MCPServer {
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: config.command)
-        process.arguments = config.args
         var environment = ProcessInfo.processInfo.environment
         for (k, v) in config.env { environment[k] = v }
+        let executable = try resolveServerCommand(config.command, environment: environment)
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: executable)
+        process.arguments = config.args
         process.environment = environment
 
         // inPipe: we write -> child stdin.  outPipe: child stdout -> we read.

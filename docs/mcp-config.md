@@ -24,7 +24,7 @@ the model. The set of servers is described by a JSON file passed with `--mcp-con
 | Field        | Required | Type              | Meaning |
 |--------------|----------|-------------------|---------|
 | `name`       | yes      | string            | Unique label for the server (used in logs and to disambiguate tool-name collisions). |
-| `command`    | yes      | string            | Executable to spawn: an absolute path, or a name resolvable on `PATH`. |
+| `command`    | yes      | string            | Executable to spawn: an absolute path, or a bare name that mlx-agent looks up in the absolute folders of the server's `PATH` (the inherited one, or `env`'s `PATH` when set). A relative path such as `./server` is refused, and the working directory is never searched, so a file in the project folder cannot stand in for a server. |
 | `args`       | no       | array of string   | Arguments passed to `command` (argv). Defaults to none. |
 | `env`        | no       | object            | Extra environment variables, merged over the inherited environment. |
 | `gatedTools` | no       | array of string   | Tool names (the server's REAL tool names) that require user permission before each call. |
