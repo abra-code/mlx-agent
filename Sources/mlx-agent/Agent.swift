@@ -45,6 +45,10 @@ struct AgentGuardrails: Sendable {
     /// The Foundation Models backend's cap on calls in one pass. It cannot see rounds, and its
     /// 4096-token window fills within a few calls, so it keeps the old number.
     static let foundationCallsPerPass = 10
+    /// Tool calls run from one model response. A real response asks for a handful; one asking
+    /// for thousands is broken or steered, and would otherwise run them all (or ask the user
+    /// about each). The rest are answered "not run" so the history stays well formed.
+    static let maxCallsPerPass = 64
     var toolTimeout: TimeInterval = 60
     var resultByteBudget: Int = 32_768
     /// Local tool results reach the model with its control tokens as the tools returned them
@@ -410,6 +414,18 @@ final class Agent: @unchecked Sendable {
             // tools took (ToolLoopWatch), so it is recorded after dispatch.
             var roundKeys: [String] = []
             let roundStart = ContinuousClock.now
+            // Past the cap, calls are answered "not run" after the others, so the results keep the
+            // calls' order.
+            let cap = AgentGuardrails.maxCallsPerPass
+            var skipped: [ToolCall] = []
+            if pendingCalls.count > cap {
+                delegate?.agentEmitText(
+                    kind: .message,
+                    "\n[the model asked for \(pendingCalls.count) tool calls in one response;"
+                        + " only the first \(cap) ran]\n")
+                skipped = Array(pendingCalls[cap...])
+                pendingCalls.removeSubrange(cap...)
+            }
             for call in pendingCalls {
                 if Task.isCancelled { return .cancelled }
                 switch await dispatch(call) {
@@ -421,6 +437,14 @@ final class Agent: @unchecked Sendable {
                     roundKeys.append(
                         callKey(call) + "\u{1}" + OutsideContentEnvelope.content(text))
                 }
+            }
+            for call in skipped {
+                messages.append(
+                    .tool(
+                        errorJSON(
+                            "not run: more than \(cap) tool calls in one response;"
+                                + " ask for this one again"),
+                        id: call.id))
             }
             let roundTime = ContinuousClock.now - roundStart
 

@@ -339,6 +339,91 @@ def main():
         finally:
             agent6.close()
 
+        # Limits on one response: tool calls past the cap are answered "not run", in order, and
+        # a line or a pass past its byte cap fails the turn instead of growing without end.
+        requests_seen.clear()
+        script.clear()
+        agent7 = Agent([sys.argv[1], "acp", "--backend", "openai", "--base-url", base])
+        try:
+            agent7.await_response(agent7.send("initialize", {"protocolVersion": 1}), timeout=30)
+            sid7 = agent7.await_response(agent7.send("session/new", {"cwd": "/tmp", "mcpServers": []}),
+                                         timeout=30)["result"]["sessionId"]
+            many = [{"index": n, "id": f"call_{n}", "type": "function",
+                     "function": {"name": "get_current_time",
+                                  "arguments": json.dumps({"timezone": f"Etc/GMT+{n % 12}", "n": n})}}
+                    for n in range(70)]
+            script.append(sse([
+                {"choices": [{"delta": {"tool_calls": many}, "finish_reason": None}]},
+                {"choices": [{"delta": {}, "finish_reason": "tool_calls"}],
+                 "usage": {"prompt_tokens": 10, "completion_tokens": 5}},
+            ]))
+            script.append(text_response("Done."))
+            seen = {}
+            r = agent7.await_response(agent7.send("session/prompt", {
+                "sessionId": sid7, "prompt": [{"type": "text", "text": "check 70 zones"}]}),
+                on_update=collect_updates(seen), timeout=120)
+            check("70 calls in one response end the turn normally",
+                  r.get("result", {}).get("stopReason") == "end_turn" and len(requests_seen) == 2,
+                  f"stopReason={r.get('result', {}).get('stopReason')} requests={len(requests_seen)}")
+            check("  and say that only 64 ran",
+                  "asked for 70 tool calls in one response; only the first 64 ran"
+                  in seen.get("agent_message_chunk", ""),
+                  repr(seen.get("agent_message_chunk", "")[:200]))
+            results = [m for m in requests_seen[-1]["messages"] if m.get("role") == "tool"] if requests_seen else []
+            check("  every call is answered, in order",
+                  [m.get("tool_call_id") for m in results] == [f"call_{n}" for n in range(70)],
+                  f"{len(results)} results")
+            check("  the last 6 as not run, the first 64 not",
+                  all("not run: more than 64 tool calls" in m.get("content", "") for m in results[64:])
+                  and not any("not run" in m.get("content", "") for m in results[:64]),
+                  repr([m.get("content", "")[:60] for m in results[63:65]]))
+
+            script.append("data: " + "x" * (17 << 20))
+            r = agent7.await_response(agent7.send("session/prompt", {
+                "sessionId": sid7, "prompt": [{"type": "text", "text": "long line"}]}),
+                on_update=collect_updates({}), timeout=120)
+            check("a line over 16 MiB fails the turn",
+                  "longer than 16 MiB" in json.dumps(r.get("error", {})), repr(r)[:200])
+
+            chunk = "y" * (1 << 20)
+            script.append(sse([{"choices": [{"delta": {"content": chunk}, "finish_reason": None}]}
+                               for _ in range(17)]))
+            r = agent7.await_response(agent7.send("session/prompt", {
+                "sessionId": sid7, "prompt": [{"type": "text", "text": "long answer"}]}),
+                on_update=collect_updates({}), timeout=120)
+            check("a pass over 16 MiB fails the turn",
+                  "passed 16 MiB in one pass" in json.dumps(r.get("error", {})), repr(r)[:200])
+
+            script.append(sse([{"choices": [{"delta": {"tool_calls": [{"id": f"x{n}"} for n in range(1100)]},
+                                             "finish_reason": None}]}]))
+            r = agent7.await_response(agent7.send("session/prompt", {
+                "sessionId": sid7, "prompt": [{"type": "text", "text": "many empty calls"}]}),
+                on_update=collect_updates({}), timeout=120)
+            check("a pass opening over 1024 tool calls fails the turn",
+                  "more than 1024 tool calls in one pass" in json.dumps(r.get("error", {})), repr(r)[:200])
+
+            script.append(text_response("Still here."))
+            seen = {}
+            r = agent7.await_response(agent7.send("session/prompt", {
+                "sessionId": sid7, "prompt": [{"type": "text", "text": "hello"}]}),
+                on_update=collect_updates(seen), timeout=120)
+            check("  and the session goes on", "Still here." in seen.get("agent_message_chunk", ""),
+                  repr(seen.get("agent_message_chunk", "")[-80:]))
+
+            big = "z" * (33 << 20)
+            r = agent7.await_response(agent7.send("session/prime", {
+                "sessionId": sid7, "messages": [{"role": "user", "content": big},
+                                                {"role": "assistant", "content": big}]}), timeout=120)
+            check("a prime over 64 MiB of text is refused",
+                  "more than the 64 MiB limit" in json.dumps(r.get("error", {})), repr(r)[:200])
+            r = agent7.await_response(agent7.send("session/prime", {
+                "sessionId": sid7, "messages": [{"role": "user", "content": "hi"},
+                                                {"role": "assistant", "content": "hello"}]}), timeout=60)
+            check("  a small one still primes", "result" in r, repr(r)[:200])
+            script.clear()
+        finally:
+            agent7.close()
+
     except Exception as e:
         print(f"[FAIL] exception: {e!r}")
         fails += 1

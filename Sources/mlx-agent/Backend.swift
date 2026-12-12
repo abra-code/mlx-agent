@@ -589,6 +589,29 @@ final class URLTaskHandle: @unchecked Sendable {
 /// (ACPServer serializes prompts; oneshot runs one turn), with the message array guarded by
 /// a lock so the ACP thread can still read it.
 final class OpenAIBackend: GenerationBackend, @unchecked Sendable {
+    /// One line of the response stream. A frame carries a few tokens; a server that never sends
+    /// a newline would otherwise grow the line buffer for as long as it keeps sending.
+    static let maxStreamLineBytes = 16 << 20
+    /// What one pass may produce: answer, reasoning and tool-call arguments together. About four
+    /// million tokens, far past any context window, so only a broken or hostile server reaches it.
+    static let maxPassOutputBytes = 16 << 20
+    /// Tool calls one pass may open. Far above the 64 that Agent runs from one response: past
+    /// this the response is broken, not long, and is stopped rather than kept in the history.
+    static let maxPassToolCalls = 1024
+
+    /// The bytes of tool-call arguments in one delta's `tool_calls`, for maxPassOutputBytes.
+    static func argumentBytes(_ raw: Any?) -> Int {
+        guard let calls = raw as? [[String: Any]] else { return 0 }
+        var total = 0
+        for call in calls {
+            if let function = call["function"] as? [String: Any] {
+                total += (function["arguments"] as? String)?.utf8.count ?? 0
+                total += (function["name"] as? String)?.utf8.count ?? 0
+            }
+        }
+        return total
+    }
+
     private let chatURL: URL
     private let systemPrompt: String?
     /// Breaks the served model's control tokens in tool results (ControlTokenGuard.forGGUF).
@@ -819,11 +842,16 @@ final class OpenAIBackend: GenerationBackend, @unchecked Sendable {
             // The error body explains WHY (bad request, no model loaded, ...); surface a
             // bounded prefix of it rather than a bare status code. One line is the whole
             // body for llama-server's JSON errors, and stopping after it keeps a pathological
-            // body from being walked line by line.
+            // body from being walked line by line. Bounded like the stream below, since that one
+            // line is otherwise buffered for as long as the server sends without a newline.
             var body = ""
-            for try await line in bytes.lines {
-                body = loggable(line, limit: 1000)
-                break
+            do {
+                for try await line in BoundedLines(bytes, maxLineBytes: Self.maxStreamLineBytes) {
+                    body = loggable(line, limit: 1000)
+                    break
+                }
+            } catch is BoundedLines<URLSession.AsyncBytes>.LineTooLong {
+                body = "(a body line longer than \(Self.maxStreamLineBytes >> 20) MiB)"
             }
             handle.cancel()   // we are abandoning the response; do not leave the task running
             throw Self.error("llama-server returned HTTP \(http.statusCode): \(body)")
@@ -838,12 +866,26 @@ final class OpenAIBackend: GenerationBackend, @unchecked Sendable {
         var calls = ToolCallAccumulator()
         var usage: (prompt: Int, completion: Int)? = nil
         var firstToken: Date? = nil
+        // What the model produced in this pass: answer, reasoning and tool-call arguments.
+        var produced = 0
 
-        // A throw from here (Stop, or the server dying mid-answer) deliberately carries no
-        // recovery: the text streamed so far is already in `abandonedText`, and the NEXT
-        // pass flushes it. Committing it from a catch block here would race the next prompt,
-        // which the turn's own cancellation has already unblocked.
-        for try await line in bytes.lines {
+        // A throw from here (Stop, the server dying mid-answer, or a limit below) deliberately
+        // carries no recovery: the text streamed so far is already in `abandonedText`, and the
+        // NEXT pass flushes it. Committing it from a catch block here would race the next
+        // prompt, which the turn's own cancellation has already unblocked.
+        let lines = BoundedLines(bytes, maxLineBytes: Self.maxStreamLineBytes)
+        var iterator = lines.makeAsyncIterator()
+        while true {
+            let line: String
+            do {
+                guard let next = try await iterator.next() else { break }
+                line = next
+            } catch is BoundedLines<URLSession.AsyncBytes>.LineTooLong {
+                handle.cancel()
+                throw Self.error(
+                    "the model server sent a line longer than \(Self.maxStreamLineBytes >> 20) MiB;"
+                        + " the response was stopped")
+            }
             try Task.checkCancellation()
             // SSE: skip blank separators and ":" keep-alive comments; only data: matters.
             guard line.hasPrefix("data:") else { continue }
@@ -868,6 +910,15 @@ final class OpenAIBackend: GenerationBackend, @unchecked Sendable {
                 // `text` - see the declaration of `text` above.
                 let reasoning = (delta["reasoning_content"] as? String)
                     ?? (delta["reasoning"] as? String)
+                produced += (reasoning?.utf8.count ?? 0)
+                    + ((delta["content"] as? String)?.utf8.count ?? 0)
+                    + Self.argumentBytes(delta["tool_calls"])
+                if produced > Self.maxPassOutputBytes {
+                    handle.cancel()
+                    throw Self.error(
+                        "the model's response passed \(Self.maxPassOutputBytes >> 20) MiB in one"
+                            + " pass; it was stopped")
+                }
                 if let reasoning, !reasoning.isEmpty {
                     if firstToken == nil { firstToken = Date() }
                     continuation.yield(.reasoning(reasoning))
@@ -883,6 +934,14 @@ final class OpenAIBackend: GenerationBackend, @unchecked Sendable {
                 if let raw = delta["tool_calls"] as? [[String: Any]] {
                     if firstToken == nil { firstToken = Date() }
                     calls.feed(raw)
+                    // A call that is only an id costs no bytes above, so the count of calls has
+                    // its own limit.
+                    if calls.slotCount > Self.maxPassToolCalls {
+                        handle.cancel()
+                        throw Self.error(
+                            "the model's response opened more than \(Self.maxPassToolCalls) tool"
+                                + " calls in one pass; it was stopped")
+                    }
                 }
             }
         }
@@ -1120,6 +1179,9 @@ private struct ToolCallAccumulator {
     }
     private var partials: [Int: Partial] = [:]
     private var order: [Int] = []
+
+    /// The calls opened so far, named or not.
+    var slotCount: Int { order.count }
 
     mutating func feed(_ entries: [[String: Any]]) {
         for entry in entries {

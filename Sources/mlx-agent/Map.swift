@@ -54,6 +54,7 @@ import MLX
 import MLXLMCommon
 import Tokenizers
 import Chunking
+import AgentText
 
 /// Live progress for one map job, shared between the generation loop (which writes token counts)
 /// and a background reporter task (which reads them and writes tok/s + ETA into status.json).
@@ -258,7 +259,7 @@ final class MapServer: @unchecked Sendable {
 
         var lastEpoch: Int? = nil
         while spoolExists() {
-            switch readJob() {
+            switch readJob(skipping: lastEpoch) {
             case .none:
                 break  // no job file, or mid-write / unparseable JSON: poll again silently
             case .invalid(let epoch, let reason):
@@ -772,27 +773,44 @@ final class MapServer: @unchecked Sendable {
         case job(Job)
     }
 
-    private func readJob() -> JobResult {
+    private func readJob(skipping seenEpoch: Int?) -> JobResult {
         // No file, or a partial/unparseable write (atomic rename makes torn reads rare): treat
         // as "nothing to do yet" and poll again - not an error.
         guard let data = try? Data(contentsOf: jobURL),
             let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
             let epoch = (obj["epoch"] as? NSNumber)?.intValue
         else { return .none }
+        // The job already run or rejected: the loop would not look at it again, so its text is not
+        // read again either (up to maxInputBytes from the spool file on every poll).
+        if epoch == seenEpoch { return .none }
         // From here the job has an identity (epoch); a structural problem is a producer mistake
         // we surface as an error rather than dropping silently. The source text is either inline
         // ("text") or in a spool file ("text_file") - the latter lets a shell producer avoid
         // JSON-encoding arbitrary content and handles large inputs cleanly. text_file is confined
         // to the spool dir (basename only) so it cannot escape via a path.
         let text: String
+        let tooLarge = "the job's text is larger than the \(Self.maxInputBytes >> 20) MiB limit"
         if let inline = obj["text"] as? String {
+            guard inline.utf8.count <= Self.maxInputBytes else {
+                return .invalid(epoch: epoch, reason: tooLarge)
+            }
             text = inline
-        } else if let name = obj["text_file"] as? String, !name.isEmpty,
-            let data = Self.readRegularFile(
-                spoolDir.appending(component: (name as NSString).lastPathComponent)),
-            let fromFile = String(data: data, encoding: .utf8)
-        {
-            text = fromFile
+        } else if let name = obj["text_file"] as? String, !name.isEmpty {
+            let read = Self.readRegularFile(
+                spoolDir.appending(component: (name as NSString).lastPathComponent),
+                maxBytes: Self.maxInputBytes)
+            switch read {
+            case .tooLarge:
+                return .invalid(epoch: epoch, reason: tooLarge)
+            case .data(let data):
+                guard let fromFile = String(data: data, encoding: .utf8) else {
+                    return .invalid(
+                        epoch: epoch, reason: "job has no \"text\" or readable \"text_file\"")
+                }
+                text = fromFile
+            case .unreadable:
+                return .invalid(epoch: epoch, reason: "job has no \"text\" or readable \"text_file\"")
+            }
         } else {
             return .invalid(epoch: epoch, reason: "job has no \"text\" or readable \"text_file\"")
         }
@@ -881,15 +899,33 @@ final class MapServer: @unchecked Sendable {
     /// name (O_NOFOLLOW), so a link planted in the spool cannot make the map read a file
     /// elsewhere and write the model's rendering of it into result.txt. O_NONBLOCK because the
     /// regular-file check comes after the open, and opening a FIFO for reading would otherwise
-    /// wait for a writer that never comes; it changes nothing for a regular file.
-    static func readRegularFile(_ url: URL) -> Data? {
+    /// wait for a writer that never comes; it changes nothing for a regular file. A file over
+    /// `maxBytes`, or one that grows past it while being read, is `.tooLarge` and is not read
+    /// whole.
+    enum RegularFileRead: Equatable {
+        case data(Data)
+        case tooLarge
+        case unreadable
+    }
+
+    static func readRegularFile(_ url: URL, maxBytes: Int) -> RegularFileRead {
         let descriptor = open(url.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
-        guard descriptor >= 0 else { return nil }
+        guard descriptor >= 0 else { return .unreadable }
         let handle = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
         var info = stat()
-        guard fstat(descriptor, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG else { return nil }
-        return try? handle.readToEnd() ?? Data()
+        guard fstat(descriptor, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG else {
+            return .unreadable
+        }
+        if info.st_size > Int64(maxBytes) { return .tooLarge }
+        guard let data = try? handle.read(upToCount: maxBytes + 1) ?? Data() else {
+            return .unreadable
+        }
+        return data.count > maxBytes ? .tooLarge : .data(data)
     }
+
+    /// The source text one map job may carry, inline or in its spool file: tens of millions of
+    /// tokens, hours of generation. Past it the job is refused with a clear status.
+    static let maxInputBytes = 64 << 20
 
     /// Why the spool folder may not be used, or nil: it must belong to this user and must not
     /// be writable by everyone, since whoever can write it chooses what the model reads and
@@ -1298,12 +1334,15 @@ private final class OpenAIMapEngine: MapEngine, @unchecked Sendable {
             }
             guard http.statusCode == 200 else {
                 var errBody = ""
-                for try await line in bytes.lines { errBody = loggable(line, limit: 1000); break }
+                for try await line in BoundedLines(bytes, maxLineBytes: OpenAIBackend.maxStreamLineBytes) {
+                    errBody = loggable(line, limit: 1000)
+                    break
+                }
                 handle.cancel()
                 throw Self.error("llama-server returned HTTP \(http.statusCode): \(errBody)")
             }
             var seen = 0
-            for try await line in bytes.lines {
+            for try await line in BoundedLines(bytes, maxLineBytes: OpenAIBackend.maxStreamLineBytes) {
                 seen += 1
                 // Cancel PROMPTLY on stop, mid-generation: dropping the connection stops the server
                 // generating (unlike MLX there is no shared mutex to drain), so break right after.
@@ -1356,7 +1395,7 @@ private final class OpenAIMapEngine: MapEngine, @unchecked Sendable {
             // The normal stop path returns via the `break` above (fallthrough past this do/catch),
             // NOT through here: the poll cancels the task and breaks synchronously, so that
             // iteration never throws. This branch is defensive for the race where handle.cancel()
-            // makes an in-flight `bytes.lines` await throw URLError.cancelled before the poll runs -
+            // makes an in-flight line read await throw URLError.cancelled before the poll runs -
             // treat that (and `stopped`) as the caller's "cancelled" (partial output), not an error.
             if stopped || (error as? URLError)?.code == .cancelled || error is CancellationError {
                 return MapServer.ChunkResult(

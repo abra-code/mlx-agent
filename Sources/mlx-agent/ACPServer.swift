@@ -50,6 +50,8 @@ enum EngineSpec: Sendable {
 }
 
 final class ACPServer: @unchecked Sendable, AgentDelegate {
+    /// The text one session/prime may carry, summed over its messages.
+    static let maxPrimeBytes = 64 << 20
 
     // Resolved once from the CLI (see resolveSystemPrompt): nil means NO system message is
     // prepended - the mode a translator uses, where the instruction lives in the user turn.
@@ -464,8 +466,13 @@ final class ACPServer: @unchecked Sendable, AgentDelegate {
         return agent
     }
 
+    /// `buffer` never holds a newline between calls, so a chunk without one only extends it.
+    /// Scanning the whole buffer on every chunk instead made a long line (a large session/prime)
+    /// cost time quadratic in its length.
     private static func splitLines(buffer: inout Data, appending data: Data) -> [String] {
+        let chunkHasNewline = data.contains(0x0A)
         buffer.append(data)
+        guard chunkHasNewline else { return [] }
         var lines: [String] = []
         while let nl = buffer.firstIndex(of: 0x0A) {
             let lineData = buffer[buffer.startIndex..<nl]
@@ -1122,6 +1129,15 @@ final class ACPServer: @unchecked Sendable, AgentDelegate {
         var wireBytes = 0
         for m in rawMessages { wireBytes += (m["content"] as? String)?.utf8.count ?? 0 }
         let supplied = rawMessages.count
+        // Far more than any context window holds, condensed or not: past it, the history is
+        // refused rather than tokenized and condensed for minutes.
+        guard wireBytes <= Self.maxPrimeBytes else {
+            respondError(
+                id, -32602,
+                "session/prime: the messages hold \(wireBytes >> 20) MiB of text, more than the"
+                    + " \(Self.maxPrimeBytes >> 20) MiB limit")
+            return
+        }
 
         // No `condense` key: byte-for-byte the behavior this method has always had, including
         // staying synchronous. That is the contract - a plain prime is near-instant and every
