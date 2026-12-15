@@ -194,7 +194,7 @@ import Foundation
                     // Greedy so a repeated condensation of the same history reads the same, which
                     // is what makes the audit artifact worth keeping.
                     options: GenerationOptions(
-                        sampling: .greedy, maximumResponseTokens: policy.maxDigestTokens))
+                        samplingMode: .greedy, maximumResponseTokens: policy.maxDigestTokens))
                 return response.content.asDigestContent
             }
             log(

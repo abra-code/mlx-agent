@@ -155,7 +155,7 @@ func runFoundationCheck(prompt: String?, livePass: Bool) async -> Int {
         do {
             let response = try await session.respond(
                 to: text,
-                options: GenerationOptions(sampling: .greedy, maximumResponseTokens: 128))
+                options: GenerationOptions(samplingMode: .greedy, maximumResponseTokens: 128))
             let elapsed = Date().timeIntervalSince(started)
             print("  generation:     ok in \(String(format: "%.2f", elapsed)) s")
             print("")

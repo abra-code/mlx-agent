@@ -524,7 +524,7 @@ final class FoundationBackend: GenerationBackend, InternalToolDispatchingBackend
                 sampling = .random(top: 50, seed: seed)
             }
             return GenerationOptions(
-                sampling: sampling,
+                samplingMode: sampling,
                 temperature: parameters.temperature == 0 ? nil : Double(parameters.temperature),
                 // The model's whole context is 4096, so an unbounded request cannot be honored
                 // anyway; capping keeps a runaway generation from spending the window.

@@ -428,7 +428,8 @@ extension SandboxEnvironment {
         var cache = ""
         var buffer = [CChar](repeating: 0, count: Int(PATH_MAX))
         if confstr(_CS_DARWIN_USER_CACHE_DIR, &buffer, buffer.count) > 0 {
-            cache = SandboxPaths.resolve(String(cString: buffer))
+            let bytes = buffer.prefix { $0 != 0 }.map { UInt8(bitPattern: $0) }
+            cache = SandboxPaths.resolve(String(decoding: bytes, as: UTF8.self))
             while cache.count > 1, cache.hasSuffix("/") { cache.removeLast() }
         }
         return SandboxEnvironment(
