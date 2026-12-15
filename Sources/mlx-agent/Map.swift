@@ -50,6 +50,7 @@
 // Exits when the spool directory disappears (owner quit) or stdin hits EOF (parent death).
 
 import Foundation
+import os
 import MLX
 import MLXLMCommon
 import Tokenizers
@@ -1261,10 +1262,13 @@ private final class OpenAIMapEngine: MapEngine, @unchecked Sendable {
         // method counts each finished chunk again - all cache hits after the first). It runs on a
         // background thread so the blocking requests never stall a cooperative-pool thread. A
         // tokenize failure is latched and rethrown after the split (the closure cannot throw),
-        // failing the job as state "error".
-        let counter = TokenCounter(url: tokenizeURL, session: urlSession)
+        // failing the job as state "error". The counter is made inside the block, so it never
+        // crosses a thread boundary: it is not Sendable and needs no lock.
+        let url = tokenizeURL
+        let session = urlSession
         return try await withCheckedThrowingContinuation { cont in
             DispatchQueue.global(qos: .userInitiated).async {
+                let counter = TokenCounter(url: url, session: session)
                 let chunks = Chunker.make(text, budget: budget) { counter.count($0) }
                 if let error = counter.firstError { cont.resume(throwing: error); return }
                 let counts = chunks.map { counter.count($0.text) }
@@ -1499,28 +1503,32 @@ private final class TokenCounter {
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.httpBody = try JSONSerialization.data(
             withJSONObject: ["content": content, "add_special": false])
+        // The completion handler runs on the session's delegate queue, so the result crosses
+        // threads in a lock; the semaphore only does the waiting.
         let sem = DispatchSemaphore(value: 0)
-        var outcome: Result<Int, Error> = .failure(
-            OpenAIMapEngine.error("no response from \(url.absoluteString)"))
+        let outcome = OSAllocatedUnfairLock<Result<Int, Error>>(
+            initialState: .failure(OpenAIMapEngine.error("no response from \(url.absoluteString)")))
         let task = session.dataTask(with: request) { data, response, error in
             defer { sem.signal() }
             if let error {
-                outcome = .failure(error)
+                outcome.withLock { $0 = .failure(error) }
                 return
             }
             guard let http = response as? HTTPURLResponse, http.statusCode == 200, let data,
                 let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                 let tokens = obj["tokens"] as? [Any]
             else {
-                outcome = .failure(
-                    OpenAIMapEngine.error(
-                        "tokenize failed: HTTP \((response as? HTTPURLResponse)?.statusCode ?? -1)"))
+                let status = (response as? HTTPURLResponse)?.statusCode ?? -1
+                outcome.withLock {
+                    $0 = .failure(OpenAIMapEngine.error("tokenize failed: HTTP \(status)"))
+                }
                 return
             }
-            outcome = .success(tokens.count)
+            let count = tokens.count
+            outcome.withLock { $0 = .success(count) }
         }
         task.resume()
         sem.wait()
-        return try outcome.get()
+        return try outcome.withLock { $0 }.get()
     }
 }
